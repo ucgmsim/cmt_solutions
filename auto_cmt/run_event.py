@@ -18,6 +18,7 @@ from auto_cmt.run_cmt import (
     build_nz_velocity_grid,
     load_event_row,
     run_cmt_inversion,
+    use_relocation,
 )
 from qcore import cli
 
@@ -216,6 +217,8 @@ def run_cmt_event(
     share_work: Annotated[bool, typer.Option()] = True,
     background_figures: Annotated[bool, typer.Option()] = True,
     shared_xl: Annotated[bool, typer.Option()] = False,
+    relocated_event_csv: Annotated[Path | None, typer.Option(dir_okay=False)] = None,
+    relocation_depth_mode: Annotated[str, typer.Option()] = "centre",
 ) -> pd.DataFrame:
     """
     Run the all_stations, azimuth and drop_outliers_dev CMT runs of one event.
@@ -259,6 +262,13 @@ def run_cmt_event(
         Give the azimuth and drop_outliers_dev runs the all_stations run's
         Axitra ``xl`` so they reuse its Green's functions (small numerical
         change to those two runs).
+    relocated_event_csv : Path, optional
+        relocated_event.csv from the NonLinLoc relocation step, used by all
+        three runs where it passes the quality guards (see
+        ``auto_cmt.relocation``); relocation_decision.csv records what was used.
+    relocation_depth_mode : str, optional
+        "centre" keeps the production depth search around the relocated depth,
+        "narrow" searches only its 95% interval.
 
     Returns
     -------
@@ -268,6 +278,9 @@ def run_cmt_event(
     start = time.perf_counter()
     output_dir.mkdir(parents=True, exist_ok=True)
     event_row = load_event_row(event_id, event_csv_path)
+    event_row, relocation_overrides = use_relocation(
+        event_row, relocated_event_csv, relocation_depth_mode, output_dir
+    )
     velocity_model = build_nz_velocity_grid(nz_3dvm_path)
     gf_store_dir = output_dir / GF_STORE_DIRNAME if share_work else None
     timings = []
@@ -305,11 +318,11 @@ def run_cmt_event(
         )
         return run_dir
 
-    all_dir = run(RUN_ALL_STATIONS, None)
+    all_dir = run(RUN_ALL_STATIONS, None, overrides=relocation_overrides)
     downloaded = (
         all_dir / "metadata" / "stations_downloaded.csv" if share_work else None
     )
-    subset_overrides = {}
+    subset_overrides = dict(relocation_overrides)
     if shared_xl:
         grdat = (all_dir / "green" / "grdat.hed").read_text()
         subset_overrides["gf_xl_km"] = (

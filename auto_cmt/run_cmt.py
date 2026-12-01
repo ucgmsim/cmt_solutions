@@ -16,6 +16,7 @@ from BayesISOLA.gf_helpers import build_regular_velocity_grid
 from BayesISOLA.workflows import run_auto_cmt
 from obspy.clients.fdsn import Client as FDSNClient
 
+from auto_cmt.relocation import RELOCATION_DECISION_FILENAME, apply_relocation
 from auto_cmt.timing import PROFILE_FILENAME, TIMINGS_FILENAME, StageTimer
 from qcore import cli
 
@@ -76,6 +77,44 @@ def inversion_band(magnitude: float) -> tuple[float, float]:
         PRODUCTION_BAND otherwise.
     """
     return SMALL_EVENT_BAND if magnitude < SMALL_EVENT_MAX_MAG else PRODUCTION_BAND
+
+
+def use_relocation(
+    event_row: pd.Series,
+    relocated_event_csv: Path | None,
+    depth_mode: str,
+    output_dir: Path,
+) -> tuple[pd.Series, dict[str, Any]]:
+    """
+    Apply an optional NonLinLoc relocation and record the decision.
+
+    Parameters
+    ----------
+    event_row : pd.Series
+        Catalogue event row from ``load_event_row``.
+    relocated_event_csv : Path or None
+        relocated_event.csv from the relocation step; None keeps the catalogue.
+    depth_mode : str
+        "centre" or "narrow", see ``auto_cmt.relocation.apply_relocation``.
+    output_dir : Path
+        Folder to write relocation_decision.csv into.
+
+    Returns
+    -------
+    event_row : pd.Series
+        Event row for the CMT.
+    overrides : dict
+        run_auto_cmt keyword overrides from the relocation.
+    """
+    if relocated_event_csv is None:
+        return event_row, {}
+    event_row, overrides, decision_df = apply_relocation(
+        event_row, relocated_event_csv, depth_mode
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    decision_df.to_csv(output_dir / RELOCATION_DECISION_FILENAME, index=False)
+    print(f"\nRelocation: {decision_df['reason'].iloc[0]}")
+    return event_row, overrides
 
 
 def build_nz_velocity_grid(nz_3dvm_path: Path = DEFAULT_NZ_3DVM_PATH) -> Any:
@@ -412,6 +451,8 @@ def run_cmt(
     drop_stations: Annotated[list[str] | None, typer.Option()] = None,
     deviatoric: Annotated[bool, typer.Option(is_flag=True)] = False,
     profile: Annotated[bool, typer.Option(is_flag=True)] = False,
+    relocated_event_csv: Annotated[Path | None, typer.Option(dir_okay=False)] = None,
+    relocation_depth_mode: Annotated[str, typer.Option()] = "centre",
 ) -> dict:
     """
     Run the 1-D CMT inversion for one GeoNet event.
@@ -453,6 +494,13 @@ def run_cmt(
         Invert for a deviatoric moment tensor only (no isotropic component).
     profile : bool, optional
         Also write a cProfile dump of the inversion to results/profile.prof.
+    relocated_event_csv : Path, optional
+        relocated_event.csv from the NonLinLoc relocation step. Its epicentre,
+        origin time and depth replace the catalogue values where they pass the
+        quality guards; a missing file or failed relocation keeps the catalogue.
+    relocation_depth_mode : str, optional
+        "centre" keeps the production depth search around the relocated depth,
+        "narrow" searches only its 95% interval.
 
     Returns
     -------
@@ -463,6 +511,9 @@ def run_cmt(
     start_time = time.time()
 
     event_row = load_event_row(event_id, event_csv_path)
+    event_row, relocation_overrides = use_relocation(
+        event_row, relocated_event_csv, relocation_depth_mode, output_dir
+    )
 
     print("\nBuilding velocity model grid")
     nz_grid_ll = build_nz_velocity_grid(nz_3dvm_path)
@@ -480,6 +531,7 @@ def run_cmt(
         drop_stations=drop_stations,
         deviatoric=deviatoric,
         profile=profile,
+        overrides=relocation_overrides,
     )
 
     print(f"Elapsed time: {time.time() - start_time:.2f} seconds")
