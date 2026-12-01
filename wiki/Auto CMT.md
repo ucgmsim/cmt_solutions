@@ -116,6 +116,23 @@ timings = run_cmt_event("2026p576643", Path("earthquake_source_table.csv"), Path
 - With BayesISOLA 0.3.0 and `run_event.py`, all three solutions are written after 7.9 min, and the event (including figures) finishes after 10.3 min.
 - The solutions are bit-identical to running the three variants separately with 0.3.0, and within float32 rounding of 0.2.2 (moment tensor < 5e-8 relative).
 
+## 2b-i. Starting from a NonLinLoc relocation (optional)
+
+GeoNet's automatic locations (LOCSAT, iasp91, often a fixed 12 km depth) can be tens of km off, especially offshore. A separate relocation step (PhaseNet picks + NonLinLoc with 3-D travel times from the NZCVM velocity model) writes `relocated_event.csv`, and both `run_cmt.py` and `run_event.py` can start from it:
+
+```bash
+python -m auto_cmt.run_event 2026p576643 earthquake_source_table.csv ./cmt_1d --relocated-event-csv relocated_event.csv
+```
+
+The relocation runs in its own environment (TensorFlow 2.16 and numpy 1.26 for PhaseNet), so auto_cmt only reads its CSV. `auto_cmt/relocation.py` decides what to use:
+
+| Part | Used when | Otherwise |
+| --- | --- | --- |
+| Epicentre and origin time | status `located`, at least 4 stations, 95% horizontal ellipse ≤ 60 km | catalogue |
+| Depth | epicentre used, 95% depth interval ≤ ±10 km, depth ≥ 3 km, interval does not reach above the surface | catalogue |
+
+A missing file or a `failed` status (e.g. NLLoc rejected the solution) keeps the catalogue hypocentre. `--relocation-depth-mode centre` (default) keeps the production depth search (0.3–3 × depth) around the relocated depth; `narrow` searches only the relocated 95% depth interval. Each run writes `relocation_decision.csv` with what was used and why.
+
 ## 2c. Timing and profiling
 
 Every `run_cmt_inversion` call writes `results/timings.csv`, even if the inversion fails. It has one row per BayesISOLA stage, with `calls`, `inclusive_s`, `exclusive_s` (inclusive minus nested stages) and `percent` of the total. It also has an `other` row for untimed code and a `total` row.
