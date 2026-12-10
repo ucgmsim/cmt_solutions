@@ -233,6 +233,25 @@ def _read_first_row(ffp: Path) -> dict[str, Any]:
     return df.iloc[0].to_dict() if len(df) else {}
 
 
+def _station_list(stations: Any) -> str:
+    """
+    Convert an auto_prune comma separated station list to the ; separated form
+
+    Parameters
+    ----------
+    stations : Any
+        Comma separated station IDs, NaN or None
+
+    Returns
+    -------
+    stations : str
+        ; separated station IDs (as in the 3-run cmt_selection.csv)
+    """
+    if stations is None or pd.isna(stations):
+        return ""
+    return ";".join(s.strip() for s in str(stations).split(",") if s.strip())
+
+
 def build_selection_df(
     output_dir: Path, decision: dict[str, Any], trials: pd.DataFrame
 ) -> pd.DataFrame:
@@ -278,8 +297,8 @@ def build_selection_df(
                 "centroid_depth_km": centroid.get("centroid_depth_km", np.nan),
                 "n_stations": jackknife.get("n_active_stations", np.nan),
                 "stability_status": jackknife.get("stability_status", ""),
-                "dropped_stations": trial.get("actual_removed", "") if trial else "",
-                "added_stations": trial.get("actual_added", "") if trial else "",
+                "dropped_stations": _station_list(trial.get("actual_removed")),
+                "added_stations": _station_list(trial.get("actual_added")),
                 "selected": relative_dir == decision["selected_directory"],
                 "prune_outcome": decision.get("outcome", ""),
                 "prune_reason": decision.get("outcome_reason", ""),

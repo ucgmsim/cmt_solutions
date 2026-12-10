@@ -89,6 +89,26 @@ def event_dict(event_row: pd.Series) -> dict[str, Any]:
     }
 
 
+def find_stationxml(stationxml_dir: Path, station: str) -> Path:
+    """
+    Find the StationXML of a station, named NET.STA.xml (NZGMDB main) or STA.xml
+
+    Parameters
+    ----------
+    stationxml_dir : Path
+        NZGMDB stationxml folder
+    station : str
+        Station code
+
+    Returns
+    -------
+    xml_ffp : Path
+        StationXML file, STA.xml (may not exist) when no file is found
+    """
+    matches = sorted(stationxml_dir.glob(f"*.{station}.xml"))
+    return matches[0] if matches else stationxml_dir / f"{station}.xml"
+
+
 def _station_row(
     record: pd.Series, xml_ffp: Path, mseed_ffp: Path, event: dict[str, Any]
 ) -> dict[str, Any] | None:
@@ -174,7 +194,7 @@ def load_nzgmdb_picks(
     phase_table_ffp : Path
         NZGMDB phase_arrival_table.csv (one P and one S pick per record)
     stationxml_dir : Path
-        NZGMDB stationxml folder (one STA.xml per station)
+        NZGMDB stationxml folder (one NET.STA.xml or STA.xml per station)
     mseed_dir : Path
         NZGMDB mseed folder of the event (record_id.mseed)
     min_pick_score : dict, optional
@@ -196,7 +216,7 @@ def load_nzgmdb_picks(
     skipped = []
     rows = []
     for _, record in phase_df.iterrows():
-        xml_ffp = stationxml_dir / f"{record['station']}.xml"
+        xml_ffp = find_stationxml(stationxml_dir, record["station"])
         mseed_ffp = mseed_dir / f"{record['record_id']}.mseed"
         if record["prefix"] not in CHANNEL_PRIORITY:
             reason = f"channel {record['prefix']} not used"
