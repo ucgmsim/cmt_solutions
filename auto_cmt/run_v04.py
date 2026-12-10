@@ -427,7 +427,7 @@ def run_cmt_v04(
     selection_df["prune_s"] = round(prune_s, 1)
     selection_df.to_csv(output_dir / CMT_SELECTION_FILENAME, index=False)
     print(
-        f"\nSelected {decision['selected_directory']} ({decision['outcome']}: "
+        f"\nSelected {decision['selected_solution']} ({decision['outcome']}: "
         f"{decision['outcome_reason']})\n{selection_df.to_string(index=False)}"
     )
     return selection_df
