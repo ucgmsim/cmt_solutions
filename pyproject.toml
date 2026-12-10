@@ -26,6 +26,10 @@ include = ["cmt_solutions*", "auto_cmt*"]
 auto_cmt = ["*.csv"]
 cmt_solutions = ["data/*.csv"]
 
+[tool.ruff]
+# Vendored NonLinLoc relocation modules, kept as supplied
+extend-exclude = ["auto_cmt/nonlinloc"]
+
 [tool.ruff.lint]
 extend-select = [
   # isort imports
