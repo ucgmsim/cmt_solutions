@@ -124,7 +124,7 @@ GeoNet's automatic locations (LOCSAT, iasp91, often a fixed 12 km depth) can be 
 python -m auto_cmt.run_event 2026p576643 earthquake_source_table.csv ./cmt_1d --relocated-event-csv relocated_event.csv
 ```
 
-The relocation runs in its own environment (TensorFlow 2.16 and numpy 1.26 for PhaseNet), so auto_cmt only reads its CSV. `auto_cmt/relocation.py` decides what to use:
+`auto_cmt/relocate_event.py` makes this CSV in the same environment as the CMT. It reads NZGMDB's own PhaseNet picks (`flatfiles/phase_arrival_table.csv`), StationXML and miniSEED, so PhaseNet is not run a second time and no TensorFlow is needed. Only the NonLinLoc binaries and the 3-D SFile are needed (see 2d). `auto_cmt/relocation.py` decides what to use:
 
 | Part | Used when | Otherwise |
 | --- | --- | --- |
@@ -133,6 +133,37 @@ The relocation runs in its own environment (TensorFlow 2.16 and numpy 1.26 for P
 
 A missing file or a `failed` status (e.g. NLLoc rejected the solution) keeps the catalogue hypocentre. `--relocation-depth-mode centre` (default) keeps the production depth search (0.3–3 × depth) around the relocated depth; `narrow` searches only the relocated 95% depth interval. Each run writes `relocation_decision.csv` with what was used and why.
 
+## 2b-ii. BayesISOLA 0.4: relocated jackknife baseline and automatic pruning (`run_v04.py`)
+
+The settings of the v0.4.0 notebook (`auto_relocation_cmt_v040.ipynb`) are in `auto_cmt/run_v04.py`. One baseline runs with conventional and collective jackknife and reserve-station GFs, then `BayesISOLA.cmt_prune.auto_prune` tries at most two station-pruned trials and keeps the first one that is accepted (pruning is skipped above VR 0.70).
+
+```bash
+# 1. Relocate from the NZGMDB picks of the event
+E=/scratch/SeismicNow/data/live_data/2026p889813
+python -m auto_cmt.relocate_event 2026p889813 $E/flatfiles/earthquake_source_table.csv \
+    $E/flatfiles/phase_arrival_table.csv $E/stationxml $E/waveforms/2026/2026p889813/mseed ./relocation
+# 2. BayesISOLA 0.4 baseline + pruning from the relocated start
+python -m auto_cmt.run_v04 2026p889813 $E/flatfiles/earthquake_source_table.csv ./cmt_1d \
+    --relocated-event-csv relocation/relocated_event.csv
+```
+
+The NZGMDB real-time pipeline runs both steps with `python -m nzgmdb.scripts.run_auto_cmt run-cmt-pipeline <evid> <event_dir>/cmt_1d --method v04` (the default).
+
+| Setting | Value |
+| --- | --- |
+| Depth search | relocated depth ± max(2 × 95% depth interval, 10 km); 0.3–3 × catalogue depth if the relocated depth is not used |
+| Band | 0.04–0.08 Hz below M5, 0.02–0.05 Hz from M5 (catalogue magnitude) |
+| Location / time uncertainty | 6 km / 4 s |
+| Inversion | deviatoric, noise covariance with cross-covariance, azimuth control (2 sectors, 3 stations per sector) |
+| Pruning | VR target 0.70, at least 4 retained stations and 5 valid leave-one-out solutions |
+
+Outputs in the event CMT folder:
+
+- `baseline/`: the baseline run. Its pruning trials are in `baseline/candidate_<id>/`.
+- `cmt_selection.csv`: one row for the baseline and one per trial, with `selected` marking the solution used.
+- `cmt_solution.csv`: the selected solution. The baseline is written first, as soon as it exists.
+- `pruning_decision.csv`, `relocation_decision.csv` and `relocation/relocated_event.csv`.
+
 ## 2c. Timing and profiling
 
 Every `run_cmt_inversion` call writes `results/timings.csv`, even if the inversion fails. It has one row per BayesISOLA stage, with `calls`, `inclusive_s`, `exclusive_s` (inclusive minus nested stages) and `percent` of the total. It also has an `other` row for untimed code and a `total` row.
@@ -140,6 +171,26 @@ Every `run_cmt_inversion` call writes `results/timings.csv`, even if the inversi
 The stages are timed by temporarily wrapping BayesISOLA functions (`auto_cmt/timing.py`, `BAYESISOLA_STAGES`), so BayesISOLA itself is not modified. The stages are download, station selection, waveform loading, mouse detection, station velocity models, data processing, filtering, Green's functions, time-shifted data, adaptive grid reruns, covariance, MT inversion, jackknife, results/uncertainty, writing tables, plots and the HTML report. If a BayesISOLA upgrade renames one of these functions, that stage is skipped with a warning and the run continues.
 
 Pass `--profile` (or `profile=True`) to also write a cProfile dump to `results/profile.prof`, which you can view with `snakeviz results/profile.prof`.
+
+## 2d. Environment on Hypocentre
+
+One conda env, `seismicnow_reloc_cmt`, holds NZGMDB (main), cmt_solutions and BayesISOLA 0.4.0. NonLinLoc and the SFile are already on Hypocentre (`/scratch/joel_tmp/reloc/SETUP_NOTES.md`):
+
+| Item | Path |
+| --- | --- |
+| NonLinLoc `Grid2Time`, `NLLoc` | `/scratch/joel_tmp/reloc/NonLinLoc/src/bin` (default `--nll-bin`) |
+| SFile (NZCVM, EPSG:2193, 1 km, 300 km deep) | `/scratch/joel_tmp/reloc/vm/nz_gmdb_1km_300km_ep_q.sfile` (default `--model-sfile`) |
+
+```bash
+conda create -n seismicnow_reloc_cmt python=3.12 pip
+conda activate seismicnow_reloc_cmt
+grep -v "^cmt-solutions" nzgmdb/requirements.txt > reqs.txt && pip install -r reqs.txt
+pip install -e ./cmt_solutions
+pip install --no-deps -e ./nzgmdb
+# BayesISOLA 0.4.0 needs numpy < 2.5: numpy 2.5 np.linalg.eig always returns complex
+# values, which breaks BayesISOLA.MT_comps.decompose (arctan2 TypeError)
+pip install "numpy<2.5"
+```
 
 ## 3. Notes
 
