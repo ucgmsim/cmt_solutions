@@ -248,13 +248,9 @@ def _resolve_nll_bin(directory):
 
 def _publish(fig, *, show: bool):
     """Display from a notebook if requested, and always release pyplot state."""
-    if show:
-        try:
-            from IPython.display import display
-            display(fig)
-        except ImportError:
-            pass
     import matplotlib.pyplot as plt
+    if show:
+        plt.show()
     plt.close(fig)
 
 
