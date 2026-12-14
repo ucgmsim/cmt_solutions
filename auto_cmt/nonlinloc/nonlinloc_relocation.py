@@ -1,14 +1,10 @@
-"""PhaseNet + NonLinLoc 3D earthquake relocation from a native SW4 SFile.
+"""NonLinLoc 3-D earthquake relocation from screened phase picks and a native SW4 SFile.
 
-High-level interface: ``auto_relocation.AutoRelocator`` or
-``auto_relocation.auto_relocate``. The scientific functions here remain usable
-individually in the sequence ``acquire_waveforms`` -> ``run_phasenet`` ->
-``screen_picks`` -> ``relocate``. Each public function now documents inputs,
-units, outputs and the distinction between TauP screening and SFile-derived
-3D travel times. Use ``plot_picks``, ``plot_relocation_geographic``
-(``plot_relocation`` is a compatible alias), ``plot_velocity_model``, and
-``plot_residuals`` for diagnostics;
-``load_relocation`` reopens a completed run.
+Use ``screen_picks`` -> ``relocate`` on a ``PhaseNetResult`` (picks and
+stations), then ``plot_relocation_geographic`` (``plot_relocation`` is an alias)
+and ``plot_residuals`` for diagnostics; ``load_relocation`` reopens a completed
+run. TauP (1-D) is used only to screen picks; the location uses 3-D P and S
+travel-time grids computed by Grid2Time from the SFile.
 
 Geography uses degrees, times are UTC, distances/depths are kilometres.
 Native travel-time coordinates use rotated SW4 x/y and positive-down z (km).
@@ -18,41 +14,35 @@ The SFile's physical generation CRS must be specified separately.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from functools import lru_cache
 import shutil
-import time
 import json
 import math
 import os
 import re
 import shlex
 import subprocess
-import sys
 import tempfile
 
 import numpy as np
 import pandas as pd
-from obspy import Stream, UTCDateTime, read, read_inventory
+from obspy import UTCDateTime
 from obspy.geodetics import gps2dist_azimuth
 from obspy.taup import TauPyModel
 from scipy.interpolate import RegularGridInterpolator
 
 from .sfile_reader import SFile
-from .nonlinloc_vm import VelocityModel3D, load_velocity_model
-from .auto_relocation import get_max_radius  # One local implementation, no MTtime dependency.
+from .nonlinloc_vm import VelocityModel3D
 
 
 _PHASES = ("P", "S")
 _PHASE_LISTS = {"P": ["P", "p", "Pn", "Pg"], "S": ["S", "s", "Sn", "Sg"]}
 _ID_COLUMNS = ("event_id", "station_id", "network", "station", "location", "location_label",
                "channel_prefix", "phase", "pick_time_utc", "origin_time")
-_COMPONENTS = ("ZNE", "Z12", "123")
 _STATION_AXES = ["x_km", "y_km", "z_km"]
 _PICK_COLUMNS = ["station_id", "phase", "pick_time_utc", "time_from_reference_s", "score", "phase_index"]
 
@@ -152,348 +142,6 @@ def _travel_times(taup, event, lat, lon):
             for p in _PHASES}
 
 
-def _station_families(inventory, priority, ground_level, time):
-    """Select available 3C channel families from FDSN StationXML.
-
-    ``ground_level=True`` requires all three channel sensor depths to be
-    approximately zero metres relative to station ground level (tolerance
-    1e-6 m). Station elevation above sea level is not a ground-level test.
-    Every returned row records its *actual* ``ground_level`` status, including
-    when the filter is disabled. The channel family must also have consistent
-    3C coordinates, depths, and sample rates, with active channel epochs.
-    """
-    stations = {}
-    for net in inventory:
-        for sta in net:
-            groups = {}
-            for ch in sta:
-                prefix = ch.code[:2]
-                if prefix in priority and ch.is_active(time=time):
-                    groups.setdefault((ch.location_code or "", prefix), {})[ch.code[-1:]] = ch
-            for (location, prefix), channels in groups.items():
-                for scheme in _COMPONENTS:
-                    if not set(scheme).issubset(channels):
-                        continue
-                    triplet = [channels[s] for s in scheme]
-                    geometry = np.array([[ch.latitude, ch.longitude, ch.elevation, ch.depth,
-                                          ch.sample_rate] for ch in triplet], dtype=float)
-                    is_ground = bool(np.all(np.abs(geometry[:, 3]) <= 1e-6))
-                    if (not np.isfinite(geometry).all()
-                            or np.any(np.ptp(geometry, axis=0) > [1e-4, 1e-4, 1., 1e-6, 1e-8])
-                            or geometry[0, 4] <= 0 or np.any(geometry[:, 3] < 0)
-                            or (ground_level and not is_ground)):
-                        continue
-                    lat, lon, elev, depth, rate = geometry.mean(axis=0)
-                    row = dict(
-                        station_id=_identifier(f"{net.code}.{sta.code}.{location or '--'}"),
-                        network=net.code, station=sta.code, location=location,
-                        location_label=location or "--", channel_prefix=prefix, component_scheme=scheme,
-                        selected_channels=",".join(ch.code for ch in triplet),
-                        channels=",".join(sorted(ch.code for ch in triplet)),
-                        channel_priority_rank=priority.index(prefix), sample_rate=rate,
-                        station_lat=lat, station_lon=lon, station_elevation_m=elev, channel_depth_m=depth,
-                        site_lat=float(sta.latitude), site_lon=float(sta.longitude),
-                        site_elevation_m=float(sta.elevation), ground_level=is_ground,
-                    )
-                    rank = (priority.index(prefix), _COMPONENTS.index(scheme), -rate, location)
-                    stations.setdefault((net.code, sta.code), []).append((rank, row))
-                    break
-    return (row for families in stations.values() for _, row in sorted(families, key=lambda item: item[0]))
-
-
-def _triplet(stream, station):
-    """Select the named 3C traces and reject gaps or missing components."""
-    selected = stream.select(network=station["network"], station=station["station"],
-                             location=station["location"])
-    codes = set(station["selected_channels"].split(","))
-    selected.traces = [tr for tr in selected if tr.stats.channel in codes]
-    if any(gap[-1] > 0 for gap in selected.get_gaps()):
-        raise ValueError("A selected waveform channel has a sample gap.")
-    selected.merge(method=0)
-    if (len(selected) != 3 or {tr.stats.channel for tr in selected} != codes
-            or any(np.ma.is_masked(tr.data) for tr in selected)):
-        raise ValueError("Need three continuous selected channels.")
-    return selected
-
-
-def _validate_waveforms(stream, inventory, row, start, end, time):
-    """Check selected three-component waveform span and StationXML epochs."""
-    stream = _triplet(stream, row)
-    tolerance = max(tr.stats.delta for tr in stream) + 1e-6
-    if max(tr.stats.starttime for tr in stream) > start + tolerance or min(
-            tr.stats.endtime for tr in stream) < end - tolerance:
-        raise ValueError("Waveforms do not cover the requested interval.")
-    expected = [row[key] for key in ("station_lat", "station_lon", "station_elevation_m", "channel_depth_m")]
-    for tr in stream:
-        epoch = inventory.select(network=tr.stats.network, station=tr.stats.station,
-                                 location=tr.stats.location, channel=tr.stats.channel, time=time)
-        if not any((ch.start_date is None or ch.start_date <= start+tolerance)
-                   and (ch.end_date is None or ch.end_date >= end-tolerance)
-                   for net in epoch for sta in net for ch in sta):
-            raise ValueError(f"StationXML epoch does not cover the request for {tr.id}.")
-        try:
-            inventory.get_response(tr.id, time)
-            meta = inventory.get_channel_metadata(tr.id, time)
-        except Exception as exc:
-            # ObsPy Inventory raises a plain Exception for a missing epoch.
-            raise ValueError(f"Missing StationXML response or channel epoch for {tr.id}.") from exc
-        observed = [meta[key] for key in ("latitude", "longitude", "elevation", "local_depth")]
-        if (not np.allclose(observed, expected, atol=[1e-4, 1e-4, 1., 1e-6], rtol=0)
-                or not np.isfinite([meta["azimuth"], meta["dip"]]).all()):
-            raise ValueError(f"StationXML geometry or orientation differs for {tr.id}.")
-    return stream
-
-
-def _normalise_origin_window(origin_window):
-    """Validate an optional explicit origin-relative acquisition window.
-
-    Returns None or a portable JSON-ready mapping of ``t_before_s`` and
-    ``t_after_s``. No moment-tensor workflow is imported.
-    """
-    if origin_window is None:
-        return None
-    if not isinstance(origin_window, Mapping) or set(origin_window) != {"t_before_s", "t_after_s"}:
-        raise ValueError("origin_window must supply exactly t_before_s and t_after_s in seconds.")
-    window = {key: float(origin_window[key]) for key in ("t_before_s", "t_after_s")}
-    if not np.isfinite(list(window.values())).all() or min(window.values()) < 0.:
-        raise ValueError("origin_window times must be nonnegative finite seconds.")
-    return window
-
-
-def acquire_waveforms(
-    event, output_dir, *, client="GEONET", min_radius_km=0., max_radius_km=None,
-    before_p_s=30., after_s_s=300., after_p_s=None, taup_model="iasp91",
-    channels=("HH?", "BH?", "HN?", "BN?"), channel_priority=("HH", "BH", "HN", "BN"),
-    ground_level=True, download=True, overwrite=False, raw_dir=None,
-    radius_scale_factor=1.66, origin_window=None, download_workers=1,
-):
-    """Archive FDSN three-component waveforms and StationXML for one event.
-    
-    Parameters
-    ----------
-    event : mapping
-        Required ``event_id``, ``origin_time`` (UTC), ``event_lat``,
-        ``event_lon``, and ``event_depth_km`` (positive down); optionally
-        ``magnitude``. The reference hypocentre determines TauP request windows.
-    output_dir : str or Path
-        Destination for ``raw/waveforms``, ``raw/stationxml`` and ``metadata``.
-    client : str, ObsPy FDSN Client, or sequence
-        Named provider (default ``GEONET``) or ordered fallback providers.
-    min_radius_km, max_radius_km : float or None
-        Inclusive epicentral distances in km. When ``max_radius_km=None``
-        (default), use ``get_max_radius(event['magnitude'], radius_scale_factor)``.
-        An explicit numeric maximum overrides the magnitude rule.
-    before_p_s, after_s_s : float
-        Request window from ``first predicted P - before_p_s`` to ``first
-        predicted S + after_s_s``. ``after_p_s`` instead anchors the end to P.
-    channels, channel_priority
-        Channel wildcards (e.g. HH?, BH?) and ranked two-character prefixes.
-    ground_level : bool, default True
-        Require all three selected sensors to have zero StationXML channel
-        depth (within 1e-6 m). This excludes borehole/downhole sensors, not
-        elevated ground stations. Returned station rows record their *actual*
-        ground-level status, regardless of the filter setting.
-    download : bool
-        True discovers/updates and safely reuses complete archived records;
-        False reopens a previously saved matching acquisition offline.
-    overwrite, raw_dir, download_workers
-        Re-download or share raw archives, and control parallel FDSN requests.
-    radius_scale_factor : float, default 1.66
-        Multiplier for the magnitude-dependent radius; only used when the
-        maximum radius is None. The lookup is local to this package.
-    origin_window : mapping or None
-        Optional independent acquisition time extension with explicit
-        ``{'t_before_s': seconds, 't_after_s': seconds}`` relative to origin.
-        Does not import BayesISOLA; omit when standard P/S windows suffice.
-    
-    Returns
-    -------
-    stations : pandas.DataFrame
-        One accepted three-component family per acquired station with exact
-        ``station_id`` (network.station.location), geographic coordinates,
-        distance/azimuth, predicted onsets, miniSEED and StationXML paths.
-    download_log : pandas.DataFrame
-        Details of accepted, reused, failed and excluded station families.
-    
-    Notes
-    -----
-    The archived data are checked for sample gaps, time span, valid three-
-    component channel orientations and compatible metadata inside this function.
-    A 1D TauP prediction is for acquisition and pick gating, *not* for the 3D
-    NonLinLoc travel-time calculation."""
-    from obspy.clients.fdsn import Client
-    from obspy.clients.fdsn.header import FDSNException
-
-    event = _event(event)
-    origin = UTCDateTime(event["origin_time"])
-    out = _path(output_dir)
-    meta = out / "metadata"
-    raw = _path(raw_dir) if raw_dir is not None else out/"raw"
-    if download_workers < 1 or download_workers != int(download_workers):
-        raise ValueError("Set download_workers to a positive integer.")
-    window = _normalise_origin_window(origin_window)
-    auto_radius = max_radius_km is None
-    if auto_radius:
-        if "magnitude" not in event:
-            raise ValueError("Supply event magnitude when max_radius_km=None, or provide an explicit radius.")
-        max_radius_km = get_max_radius(event["magnitude"], scale_factor=radius_scale_factor)
-    priority = tuple(str(p).upper() for p in channel_priority)
-    if not priority or len(set(priority)) != len(priority) or any(len(p) != 2 for p in priority):
-        raise ValueError("channel_priority needs unique two-character prefixes.")
-    patterns = (channels,) if isinstance(channels, str) else tuple(channels)
-    tail = float(after_p_s if after_p_s is not None else after_s_s)
-    if (not np.isfinite([min_radius_km, max_radius_km, before_p_s, tail]).all()
-            or not 0 <= min_radius_km < max_radius_km or before_p_s < 0 or tail < 0):
-        raise ValueError("Check the epicentral distance annulus and nonnegative window lengths.")
-    providers = list(client) if isinstance(client, (list, tuple)) else [client]
-    provider_names = [str(c) if isinstance(c, str) else str(getattr(c, "base_url", type(c).__name__))
-                      for c in providers]
-    settings = dict(event=event, clients=provider_names, min_radius_km=float(min_radius_km),
-                    max_radius_km=float(max_radius_km), before_p_s=float(before_p_s),
-                    end_phase="P" if after_p_s is not None else "S", post_arrival_s=tail,
-                    taup_model=str(taup_model), channels=list(patterns), channel_priority=list(priority),
-                    ground_level=bool(ground_level))
-    if raw_dir is not None or window is not None:
-        settings.update(raw_dir=str(raw), origin_window=window,
-                        radius_scale_factor=float(radius_scale_factor))
-    elif auto_radius:
-        # Preserve the configuration policy in the archive identity.
-        settings["radius_scale_factor"] = float(radius_scale_factor)
-    request_file = meta / "acquisition.json"
-    if not download:
-        saved = json.loads(request_file.read_text()) if request_file.is_file() else None
-        if saved is None or {k: v for k, v in saved.items() if k != "clients"} != {
-                k: v for k, v in settings.items() if k != "clients"}:
-            raise ValueError(f"Acquisition settings differ or are missing in {meta}. Set download=True.")
-        stations = _read_csv(meta / "stations_downloaded.csv", keep_default_na=False)
-        for row in stations.to_dict("records"):
-            try:
-                _validate_waveforms(read(row["waveform_path"]), read_inventory(row["stationxml_path"]),
-                                    row, UTCDateTime(row["request_starttime"]),
-                                    UTCDateTime(row["request_endtime"]), origin+row["p_arrival_s"])
-            except (OSError, TypeError, ValueError, LookupError) as exc:
-                raise ValueError(f"Invalid archived record for {row['station_id']}. Set download=True.") from exc
-        return stations, _read_csv(meta / "download_log.csv")
-    for folder in (raw/"waveforms", raw/"stationxml", meta):
-        folder.mkdir(parents=True, exist_ok=True)
-    taup = TauPyModel(model=str(taup_model))
-    log, candidates = [], []
-    # The padded spherical query is followed by an exact geodesic distance test.
-    query_padding_km = max(2., 0.01 * max_radius_km)
-    for provider, label in zip(providers, provider_names):
-        try:
-            service = Client(provider, timeout=45) if isinstance(provider, str) else provider
-            inv = service.get_stations(
-                latitude=event["event_lat"], longitude=event["event_lon"],
-                minradius=max(0., min_radius_km-query_padding_km)/111.195,
-                maxradius=min(180., (max_radius_km+query_padding_km)/111.195),
-                starttime=origin, endtime=origin+1., channel=",".join(patterns), level="channel",
-            )
-        except (FDSNException, OSError) as exc:
-            log.append(dict(fdsn_client=label, status="client_failed", reason=str(exc)))
-            continue
-        for row in _station_families(inv, priority, ground_level, origin):
-            row.update(event, fdsn_client=label, min_radius_km=min_radius_km, max_radius_km=max_radius_km)
-            distance, az, baz = gps2dist_azimuth(event["event_lat"], event["event_lon"],
-                                                 row["station_lat"], row["station_lon"])
-            distance /= 1000.
-            row.update(distance_km=distance, azimuth_deg=az, back_azimuth_deg=baz,
-                       r_epi=distance, r_azi=np.deg2rad(az))
-            if not min_radius_km <= distance <= max_radius_km:
-                log.append(dict(row, status="distance_excluded"))
-                continue
-            tt = _travel_times(taup, event, row["station_lat"], row["station_lon"])
-            row.update(p_arrival_s=tt["P"], s_arrival_s=tt["S"])
-            if not np.isfinite([tt["P"], tt[settings["end_phase"]]]).all():
-                log.append(dict(row, status="arrival_missing"))
-                continue
-            candidates.append((service, row))
-
-    if window is not None:
-        _write_json(meta/"acquisition_window.json", window)
-
-    groups = {}
-    for service, row in candidates:
-        groups.setdefault((row["network"], row["station"]), []).append((service, row))
-
-    def acquire_one(families):
-        records = []
-        for service, row in families:
-            sid = row["station_id"]
-            response_time = origin+row["p_arrival_s"]
-            start = response_time-before_p_s
-            end = origin+row[f"{settings['end_phase'].lower()}_arrival_s"]+tail
-            if window is not None:
-                start = min(start, origin-window["t_before_s"])
-                end = max(end, origin+window["t_after_s"])
-            row.update(request_starttime=str(start), request_endtime=str(end))
-            if end <= start:
-                records.append(dict(row, status="empty_window"))
-                continue
-            stem = f"{sid}.{row['channel_prefix']}"
-            with _grid_lock(raw/"locks"/stem):
-                wave, xml, status = _waveform_paths(
-                    raw, stem, row, start, end, response_time, overwrite, preserve=raw_dir is not None,
-                )
-                if status != "existing":
-                    padding = 2./row["sample_rate"]
-                    request = dict(network=row["network"], station=row["station"],
-                                   location=row["location_label"], channel=row["selected_channels"],
-                                   starttime=start-padding, endtime=end+padding)
-                    try:
-                        response = service.get_stations(**request, level="response")
-                        stream = _validate_waveforms(service.get_waveforms(**request), response, row,
-                                                     start, end, response_time)
-                        with tempfile.TemporaryDirectory(dir=raw) as temp:
-                            tmp_wave, tmp_xml = Path(temp)/wave.name, Path(temp)/xml.name
-                            stream.write(str(tmp_wave), format="MSEED")
-                            response.write(str(tmp_xml), format="STATIONXML")
-                            tmp_xml.replace(xml)
-                            tmp_wave.replace(wave)
-                    except (FDSNException, OSError, TypeError, ValueError, LookupError) as exc:
-                        records.append(dict(row, status="download_failed", reason=str(exc)))
-                        continue
-            row.update(waveform_path=str(wave), stationxml_path=str(xml), download_status=status)
-            return row, [*records, dict(row, status=status)]
-        return None, records
-
-    with ThreadPoolExecutor(max_workers=int(download_workers)) as pool:
-        outcomes = list(pool.map(acquire_one, groups.values()))
-    accepted = [row for row, _ in outcomes if row is not None]
-    log.extend(record for _, records in outcomes for record in records)
-    download_log = pd.DataFrame(log)
-    download_log.to_csv(meta/"download_log.csv", index=False)
-    if not accepted:
-        raise RuntimeError(f"No complete station records. See {meta/'download_log.csv'}.")
-    stations = pd.DataFrame(accepted).sort_values(["distance_km", "station_id"], ignore_index=True)
-    stations.to_csv(meta/"stations_downloaded.csv", index=False)
-    pd.DataFrame([dict(event, **{k: v for k, v in settings.items() if k != "event"})]).to_csv(
-        meta/"event.csv", index=False)
-    _write_json(request_file, settings)
-    return stations, download_log
-
-
-def _waveform_paths(raw, stem, row, start, end, response_time, overwrite, *, preserve):
-    """Locate valid cached miniSEED/StationXML files or choose new paths."""
-    wave_dir, xml_dir = raw/"waveforms", raw/"stationxml"
-    wave, xml = wave_dir/f"{stem}.mseed", xml_dir/f"{stem}.xml"
-    if not overwrite:
-        for candidate in [wave, *sorted(wave_dir.glob(f"{stem}.*.mseed"))]:
-            response = xml_dir/f"{candidate.stem}.xml"
-            if not candidate.is_file() or not response.is_file():
-                continue
-            try:
-                _validate_waveforms(read(candidate), read_inventory(response), row, start, end, response_time)
-                return candidate, response, "existing"
-            except (OSError, TypeError, ValueError, LookupError):
-                continue
-    if preserve:
-        window = _key([row["selected_channels"], str(start), str(end)])[:12]
-        wave, xml = wave_dir/f"{stem}.{window}.mseed", xml_dir/f"{stem}.{window}.xml"
-    status = ("overwritten" if overwrite else "refreshed") if wave.exists() or xml.exists() else "downloaded"
-    return wave, xml, status
-
-
 @dataclass
 class PhaseNetResult:
     """Complete PhaseNet inference outputs.
@@ -507,171 +155,6 @@ class PhaseNetResult:
     stations: pd.DataFrame
     input_dir: Path
     input_log: pd.DataFrame
-
-
-def _phase_input(row):
-    """Rotate, align and resample one archived 3C record to 100 Hz."""
-    start, end = UTCDateTime(row["request_starttime"]), UTCDateTime(row["request_endtime"])
-    stream = _triplet(read(str(row["waveform_path"]), format="MSEED", starttime=start, endtime=end), row)
-    inv = read_inventory(str(row["stationxml_path"]))
-    try:
-        orientations = [inv.get_orientation(tr.id, tr.stats.starttime) for tr in stream]
-    except Exception as exc:
-        raise ValueError("Missing orientation for a prepared waveform channel.") from exc
-    expected = {"Z": (0., -90.), "N": (0., 0.), "E": (90., 0.)}
-    aligned = (row["component_scheme"] == "ZNE" and all(
-        abs(o["dip"]-expected[tr.stats.channel[-1]][1]) <= 0.1
-        and (tr.stats.channel.endswith("Z") or
-             abs((o["azimuth"]-expected[tr.stats.channel[-1]][0]+180.) % 360.-180.) <= 0.1)
-        for tr, o in zip(stream, orientations)
-    ))
-    if not aligned:
-        stream.rotate("->ZNE", inventory=inv, components=[row["component_scheme"]])
-    st = Stream([stream.select(channel=f"{row['channel_prefix']}{c}")[0] for c in "ZNE"])
-    first = max(start, *(tr.stats.starttime for tr in st))
-    last = min(end, *(tr.stats.endtime for tr in st))
-    npts = int(np.floor((last-first)*100.+1e-5))+1
-    if npts < 3000:
-        raise ValueError("Less than 30 s of common data for the PhaseNet checkpoint.")
-    for tr in st:
-        if tr.stats.sampling_rate > 100.:
-            tr.filter("lowpass", freq=45., zerophase=True)
-        if tr.stats.sampling_rate != 100. or abs(tr.stats.starttime-first) > 1e-6 or tr.stats.npts != npts:
-            tr.interpolate(100., method="linear", starttime=first, npts=npts)
-        tr.data = np.ascontiguousarray(tr.data, dtype=np.float32)
-        if not np.isfinite(tr.data).all() or not np.ptp(tr.data):
-            raise ValueError(f"Flat or nonfinite waveform on {tr.id}.")
-    return st
-
-
-def run_phasenet(
-    event, stations, output_dir, *, phasenet_repo=None, checkpoint=None,
-    include_station_ids=None, drop_stations=(), min_pick_score=0.30, overwrite=False,
-) -> PhaseNetResult:
-    """Prepare three-component inputs and run the installed PhaseNet checkpoint.
-    
-    Parameters
-    ----------
-    event : mapping
-        Same event dictionary used for waveform acquisition.
-    stations : pandas.DataFrame
-        Table returned by ``acquire_waveforms``. The raw files are unchanged.
-    output_dir : str or Path
-        Base folder for a content-keyed ``phasenet/<hash>/`` cache.
-    phasenet_repo, checkpoint : path or None
-        Source checkout containing ``phasenet/predict.py`` and a compatible
-        pretrained checkpoint with its ``checkpoint`` metadata file.
-    include_station_ids, drop_stations : iterable or None
-        Exact network.station.location IDs, e.g. ``NZ.ABC.10``. The wrapper
-        resolves abbreviations in ``drop_stations`` before calling this function;
-        standalone core calls should supply exact IDs.
-    min_pick_score : float or mapping
-        PhaseNet candidate detection threshold, scalar or per-phase ``P/S``.
-    overwrite : bool
-        Force checkpoint inference instead of loading a completed matching cache.
-    
-    Returns
-    -------
-    PhaseNetResult
-        ``.picks``: *all* detected candidate phases with UTC picks and scores;
-        ``.stations``: successfully prepared station rows; ``.input_dir``:
-        aligned 100 Hz miniSEEDs; ``.input_log``: preparation status/reasons.
-    
-    Notes
-    -----
-    Runs ``predict.py`` as a subprocess using the *active Python interpreter*.
-    The verified PhaseNet TensorFlow/Keras environment is a prerequisite. The
-    source/checkpoint fingerprints, thresholds, input files and interpreter are
-    part of the cache key. A candidate is not yet an accepted relocation pick."""
-    event = _event(event)
-    origin = UTCDateTime(event["origin_time"])
-    thresholds = _by_phase(min_pick_score, "min_pick_score", upper=1.)
-    repo = _path(phasenet_repo or Path.home()/"dev/PhaseNet-relocation")
-    checkpoint = _path(checkpoint or repo/"model/190703-214543")
-    predict = repo/"phasenet/predict.py"
-    if not predict.is_file() or not (checkpoint/"checkpoint").is_file():
-        raise FileNotFoundError(f"PhaseNet checkout or checkpoint missing in {repo} / {checkpoint}.")
-    chosen = stations.set_index("station_id", drop=False, verify_integrity=True)
-    if include_station_ids is not None:
-        missing = set(include_station_ids) - set(chosen.index)
-        if missing:
-            print("Requested stations missing from the archive:", ", ".join(sorted(missing)))
-        chosen = chosen.loc[chosen.index.isin(include_station_ids)]
-    chosen = chosen.loc[~chosen.index.isin(drop_stations)].sort_index().copy()
-    if chosen.empty:
-        raise ValueError("The station selection is empty.")
-    chosen["location"] = chosen["location"].fillna("")
-    identity = dict(format_version=1, event=event, thresholds=thresholds,
-                    interpreter=sys.executable, versions=_versions(),
-                    script=[_file_id(p) for p in sorted((repo/"phasenet").glob("*.py"))],
-                    checkpoint=[_file_id(p) for p in sorted(checkpoint.iterdir()) if p.is_file()],
-                    records=[[_identifier(r.station_id), r.request_starttime, r.request_endtime,
-                              r.selected_channels, r.component_scheme,
-                              _file_id(_path(r.waveform_path)), _file_id(_path(r.stationxml_path))]
-                             for r in chosen.itertuples()])
-    work = _path(output_dir)/"phasenet"/_key(identity)
-    inputs = work/"input"
-    inputs.mkdir(parents=True, exist_ok=True)
-    done, log_path = work/"complete.json", work/"predict.log"
-    if done.is_file() and not overwrite:
-        prep = _read_csv(work/"input_log.csv", keep_default_na=False)
-        ready = prep.loc[prep.status.eq("ready")]
-        if (work/"candidates.csv").is_file() and all((inputs/f"{sid}.mseed").is_file() for sid in ready.station_id):
-            return PhaseNetResult(_read_csv(work/"candidates.csv"), _phase_stations(chosen, ready), inputs, prep)
-    done.unlink(missing_ok=True)
-
-    notes, starts, sizes = [], {}, {}
-    for sid, row in chosen.iterrows():
-        try:
-            stream = _phase_input(row)
-            stream.write(str(inputs/f"{sid}.mseed"), format="MSEED", encoding="FLOAT32")
-            tr = stream[0]
-            starts[sid], sizes[sid] = tr.stats.starttime, tr.stats.npts
-            notes.append((sid, "ready", "", str(tr.stats.starttime), str(tr.stats.endtime), tr.stats.npts))
-        except (OSError, TypeError, ValueError, IndexError, LookupError) as exc:
-            notes.append((sid, "skipped", str(exc), "", "", 0))
-    prep = pd.DataFrame(notes, columns=["station_id", "status", "reason", "phase_start_utc",
-                                        "phase_end_utc", "npts_at_100hz"])
-    prep.to_csv(work/"input_log.csv", index=False)
-    if not starts:
-        raise RuntimeError(f"No usable PhaseNet inputs. See {work/'input_log.csv'}.")
-    data_list = work/"input.csv"
-    pd.DataFrame({"fname": [f"{sid}.mseed" for sid in starts]}).to_csv(data_list, index=False)
-    raw = work/"picks.csv"
-    raw.unlink(missing_ok=True)
-    cmd = [sys.executable, str(predict), "--model_dir", str(checkpoint), "--format", "mseed",
-           "--data_dir", str(inputs), "--data_list", str(data_list), "--result_dir", str(work),
-           "--result_fname", "picks", "--sampling_rate", "100", "--batch_size", "1",
-           "--min_p_prob", str(thresholds["P"]), "--min_s_prob", str(thresholds["S"])]
-    env = dict(os.environ, TF_USE_LEGACY_KERAS="1", CUDA_VISIBLE_DEVICES="-1",
-               TF_NUM_INTRAOP_THREADS="1", TF_NUM_INTEROP_THREADS="1",
-               OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MPLBACKEND="Agg")
-    env.pop("PYTHONPATH", None)
-    env.pop("PYTHONHOME", None)
-    with log_path.open("w") as log:
-        status = subprocess.run(cmd, cwd=repo, env=env, stdout=log, stderr=subprocess.STDOUT)
-    if status.returncode or (not raw.is_file() and "Done with 0 P-picks and 0 S-picks" not in log_path.read_text()):
-        raise RuntimeError(f"PhaseNet failed. See {log_path}\n" + _tail(log_path))
-    rows = []
-    if raw.is_file():
-        for pick in pd.read_csv(raw).itertuples(index=False):
-            sid = Path(pick.file_name).stem
-            i = int(pick.phase_index)
-            stamp = starts[sid]+i/100.
-            if not 0 <= i < sizes[sid] or abs(stamp-UTCDateTime(pick.phase_time)) > 0.003:
-                raise ValueError(f"PhaseNet timestamp/sample index mismatch for {sid}.")
-            rows.append((sid, pick.phase_type, str(stamp), stamp-origin, float(pick.phase_score), i))
-    picks = pd.DataFrame(rows, columns=_PICK_COLUMNS).sort_values(
-        ["station_id", "time_from_reference_s"], ignore_index=True)
-    picks.to_csv(work/"candidates.csv", index=False)
-    _write_json(done, identity)
-    return PhaseNetResult(picks, _phase_stations(chosen, prep.loc[prep.status.eq("ready")]), inputs, prep)
-
-
-def _phase_stations(chosen, ready):
-    """Join successfully prepared PhaseNet inputs to station metadata."""
-    columns = ["station_id", "phase_start_utc", "phase_end_utc"]
-    return chosen.reset_index(drop=True).merge(ready[columns], on="station_id", validate="one_to_one")
 
 
 def _versions():
@@ -717,7 +200,7 @@ def screen_picks(
     event : mapping
         Event reference origin, location and depth.
     phase_result : PhaseNetResult
-        Output from ``run_phasenet``.
+        Picks and stations (e.g. from ``relocate_event.load_nzgmdb_picks``).
     output_dir : str or Path, optional
         Writes candidate, prediction and selected-arrival CSV tables here.
     taup_model : str
@@ -921,177 +404,51 @@ def _grid_geometry(axes):
     return f"{counts} {start}" + 3*f" {step:.9f}"
 
 
-def _windows_host():
-    """True for a Windows Python kernel; WSL Python itself is Linux."""
-    return sys.platform == "win32"
-
-
-@lru_cache(maxsize=1)
-def _wsl_info():
-    """Discover the default WSL distribution and Linux home, without shell startup files.
-
-    Raises an actionable error if WSL is absent, stopped, or misconfigured.
-    Both NonLinLoc and the cache use this *same* default distribution.
-    """
-    try:
-        run = subprocess.run(
-            ["wsl.exe", "-e", "/bin/sh", "-c", "printf '%s\\n' \"$WSL_DISTRO_NAME\" \"$HOME\""],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise RuntimeError("WSL2 is required for native NonLinLoc on Windows. "
-                           "Open WSL and verify that it starts before relocating.") from exc
-    values = run.stdout.strip().splitlines()
-    if run.returncode or len(values) != 2 or not values[0].strip() or not values[1].startswith("/"):
-        raise RuntimeError(f"Cannot discover the default WSL distribution/home: {run.stderr.strip()}")
-    return values[0].strip(), values[1].strip()
-
-
-def _wsl_unc(linux_path):
-    """Expose a Linux-native WSL path to Windows Python through the WSL share."""
-    distro, _ = _wsl_info()
-    value = str(linux_path)
-    if not value.startswith("/"):
-        raise ValueError(f"Expected absolute Linux path, got {value!r}.")
-    return Path("\\\\wsl.localhost\\" + distro + "\\" + value.lstrip("/").replace("/", "\\"))
-
-
-def _wsl_path(path):
-    """Translate Windows drive/WSL UNC paths to paths in the default WSL distro."""
-    path = str(path)
-    m = re.match(r"^\\\\(?:wsl\.localhost|wsl\$)\\([^\\]+)\\(.*)$", path, re.I)
-    if m:
-        distro, _ = _wsl_info()
-        if m.group(1).casefold() != distro.casefold():
-            raise ValueError(f"The path {path!r} belongs to WSL {m.group(1)!r}, "
-                             f"but the default distribution is {distro!r}.")
-        return "/" + m.group(2).replace("\\", "/")
-    run = subprocess.run(["wsl.exe", "-e", "wslpath", "-u", path],
-                         capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if run.returncode or not run.stdout.strip().startswith("/"):
-        raise RuntimeError(f"Cannot convert {path!r} into a WSL path: {run.stderr.strip()}")
-    return run.stdout.strip()
-
-
-def _default_wsl_cache():
-    """Persistent Linux-ext4 cache for large model and receiver-time grids."""
-    _, home = _wsl_info()
-    return _wsl_unc(home.rstrip("/") + "/auto_relocation_cache")
-
-
-def _wsl_run(command, *, log=None):
-    """Execute one shell command in the default WSL distribution with a clean PATH."""
-    cmd = ["wsl.exe", "-e", "/bin/sh", "-c", command]
-    if log is not None:
-        with Path(log).open("w", encoding="utf-8") as stream:
-            run = subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT)
-    else:
-        run = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    return run
-
-
 def _native_symlink(target, link):
-    """Create a native Linux symlink for binaries running in WSL, even from Windows."""
-    if _windows_host():
-        command = f"ln -s {shlex.quote(_wsl_path(target))} {shlex.quote(_wsl_path(link))}"
-        result = _wsl_run(command)
-        if result.returncode:
-            raise RuntimeError(f"Cannot create WSL symlink {link}: {result.stderr}")
-    else:
-        link.symlink_to(target, target_is_directory=True)
+    """Link a folder for NonLinLoc's relative grid paths."""
+    link.symlink_to(target, target_is_directory=True)
 
 
 def _nll_bin(bin_dir):
-    """Return a Python-visible executable folder; auto-discover WSL on Windows.
+    """Return the folder with the Grid2Time and NLLoc executables.
 
-    On Windows, ``nll_bin=None`` looks for the installed binaries beneath the
-    default WSL user's home directory, then in WSL PATH. An explicit Linux
-    absolute path or a ``wsl.localhost`` UNC path is allowed.
+    ``bin_dir=None`` finds both binaries on PATH (they must share a folder).
     """
-    if not _windows_host():
-        directory = _path(bin_dir or Path.home()/"dev/NonLinLoc/src/bin")
-        for binary in ("Grid2Time", "NLLoc"):
-            if not os.access(directory/binary, os.X_OK):
-                raise FileNotFoundError(f"Build NonLinLoc first. Executable missing: {directory/binary}")
-        return directory
     if bin_dir is None:
-        _, home = _wsl_info()
-        search = (f'd={shlex.quote(home+"/dev/NonLinLoc/src/bin")}; '
-                  'if [ -x "$d/Grid2Time" ] && [ -x "$d/NLLoc" ]; then printf "%s\\n" "$d"; '
-                  'else a=$(command -v Grid2Time); b=$(command -v NLLoc); '
-                  'if [ -n "$a" ] && [ -n "$b" ] && [ "${a%/*}" = "${b%/*}" ]; '
-                  'then printf "%s\\n" "${a%/*}"; fi; fi')
-        run = _wsl_run(search)
-        if run.returncode or not run.stdout.strip():
-            raise FileNotFoundError("Grid2Time and NLLoc not found in the default WSL distribution. "
-                                    "Install into ~/dev/NonLinLoc/src/bin or add the binaries to WSL PATH.")
-        directory = _wsl_unc(run.stdout.strip().splitlines()[-1])
-    elif str(bin_dir).startswith("/"):
-        directory = _wsl_unc(bin_dir)
+        found = {shutil.which(binary) for binary in ("Grid2Time", "NLLoc")}
+        if None in found:
+            raise FileNotFoundError("Grid2Time and NLLoc not found on PATH. Build NonLinLoc and "
+                                    "add its bin folder to PATH or pass nll_bin.")
+        folders = {Path(path).parent for path in found}
+        if len(folders) != 1:
+            raise FileNotFoundError(f"Grid2Time and NLLoc are in different folders: {folders}")
+        directory = folders.pop()
     else:
         directory = _path(bin_dir)
     for binary in ("Grid2Time", "NLLoc"):
-        if not (directory/binary).is_file():
-            raise FileNotFoundError(f"WSL NonLinLoc executable missing: {directory/binary}")
+        if not os.access(directory/binary, os.X_OK):
+            raise FileNotFoundError(f"Build NonLinLoc first. Executable missing: {directory/binary}")
     return directory
 
 
 def _nll_command(binary, control, work):
-    """Run a native NonLinLoc executable directly or through Windows-to-WSL."""
+    """Run a NonLinLoc executable in its work folder."""
     log_path = work/f"{control}.log"
-    if _windows_host():
-        cmd = (f"cd {shlex.quote(_wsl_path(work))} && "
-               f"exec {shlex.quote(_wsl_path(binary))} {shlex.quote(control)}")
-        result = _wsl_run(cmd, log=log_path)
-    else:
-        with log_path.open("w") as log:
-            result = subprocess.run([str(binary), control], cwd=work, stdout=log,
-                                    stderr=subprocess.STDOUT)
+    with log_path.open("w") as log:
+        result = subprocess.run([str(binary), control], cwd=work, stdout=log,
+                                stderr=subprocess.STDOUT)
     if result.returncode or re.search(r"^\s*ERROR\s*:", log_path.read_text(errors="replace"), re.M):
         raise RuntimeError(f"{binary.name} failed. See {log_path}\n{_tail(log_path)}")
 
 
 @contextmanager
 def _grid_lock(directory):
-    """Serialize archive/cache writers from Windows or Linux processes.
-
-    Linux uses ``flock`` in the cache. On Windows, a hashed lock is stored in
-    the native Windows temp directory to avoid byte-range locking problems on
-    WSL UNC shares. Cross-OS concurrent cache mutation is not supported.
-    """
-    if not _windows_host():
-        import fcntl
-        directory.mkdir(parents=True, exist_ok=True)
-        with (directory/"cache.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            yield
-        return
-
-    import msvcrt
-    folder = Path(tempfile.gettempdir())/"auto_relocation_locks"
-    folder.mkdir(parents=True, exist_ok=True)
-    name = sha256(str(directory).casefold().encode("utf-8")).hexdigest() + ".lock"
-    with (folder/name).open("a+b") as lock:
-        if lock.tell() == 0:
-            lock.write(b"0")
-            lock.flush()
-        lock.seek(0)
-        deadline = time.monotonic()+1800.
-        while True:
-            try:
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-                break
-            except OSError as exc:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Timed out acquiring relocation cache lock: {directory}") from exc
-                time.sleep(.15)
-        try:
-            directory.mkdir(parents=True, exist_ok=True)
-            yield
-        finally:
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-
+    """Serialize writers of one travel-time cache with ``flock``."""
+    import fcntl
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory/"cache.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 def _time_prefix(work, phase, station_id):
     """Return the canonical per-station P/S time-field output prefix."""
@@ -1123,8 +480,7 @@ def _build_time_fields(work, axes, stations, binary):
 
     Existing time buffers are reused only when their headers, geometry and
     recorded station coordinates match. Missing fields are generated in a
-    temporary working directory and committed after validation. On Windows,
-    computation remains inside the native WSL cache.
+    temporary working directory and committed after validation.
     """
     (work/"time").mkdir(exist_ok=True)
     receivers = list(stations.itertuples(index=False))
@@ -1141,13 +497,8 @@ def _build_time_fields(work, axes, stations, binary):
         with tempfile.TemporaryDirectory(prefix=f"grid_{phase}_", dir=work) as temp:
             job = Path(temp)
             (job/"time").mkdir()
-            if _windows_host():
-                # NonLinLoc accepts an absolute model-grid prefix. Avoid a
-                # Linux symlink visible to Windows Python/tempfile cleanup.
-                model_prefix = _wsl_path(work/"model"/"region")
-            else:
-                _native_symlink(work/"model", job/"model")
-                model_prefix = "model/region"
+            _native_symlink(work/"model", job/"model")
+            model_prefix = "model/region"
             sources = "".join(f"GTSRCE {r.station_id} XYZ {r.x_km:.9f} {r.y_km:.9f} {r.z_km:.9f} 0.0\n"
                               for r in missing)
             control = f"grid_{phase}.in"
@@ -1500,19 +851,12 @@ def _run_location(work, event_id, field_root, axes, search_axes, arrivals, binar
 
     Input arrivals require exact station IDs, UTC pick times and sigma in
     seconds; 3D time-field coordinates are SW4 x/y and positive-down z in km.
-    On Windows the native solver runs in WSL; the caller subsequently copies
-    compact outputs into the Windows results directory. If requested,
-    ``surface`` masks physically above-terrain hypocentres.
+    If requested, ``surface`` masks physically above-terrain hypocentres.
     """
     work.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="run_", dir=work))
-    if _windows_host():
-        # Reference native WSL fields directly, without symlinks inside a
-        # directory which Windows later walks and archives.
-        field_prefix = _wsl_path(field_root/"time"/"region")
-    else:
-        _native_symlink(field_root/"time", run/"travel_times")
-        field_prefix = "travel_times/region"
+    _native_symlink(field_root/"time", run/"travel_times")
+    field_prefix = "travel_times/region"
     lines = [f"PUBLIC_ID {event_id}\n"]
     for row in arrivals.itertuples(index=False):
         stamp = UTCDateTime(row.pick_time_utc)
@@ -1654,22 +998,6 @@ class RelocationResult:
         return relocation_uncertainty(self)
 
 
-def _reopen_grid(summary, stations):
-    """Reconstruct a TravelTimeGrid from saved metadata and station rows."""
-    bounds = summary["travel_time_axes"]
-    axes = tuple(np.linspace(start, end, count) for start, end, count in bounds)
-    spacing = axes[0][1]-axes[0][0]
-    search = tuple(np.linspace(lo, hi, int(round((hi-lo)/spacing))+1)
-                   for lo, hi in summary["search_bounds_sw4_km"].values())
-    ready = stations.loc[stations.grid_status.eq("ready")]
-    model_ref = (load_velocity_model(summary["velocity_model_spec"])
-                 if summary.get("velocity_model_spec") else _path(summary["sfile"]))
-    return TravelTimeGrid(_path(summary["travel_time_cache"]), model_ref,
-                          summary["model_crs"], axes, search,
-                          np.asarray(summary["reference_xyz_sw4_km"]), ready, stations,
-                          _path(summary["nll_bin"]), summary.get("grid_plan"))
-
-
 def load_relocation(output_dir) -> RelocationResult:
     """Reload a completed native relocation for plots or fixed-source CMT.
     
@@ -1683,7 +1011,7 @@ def load_relocation(output_dir) -> RelocationResult:
     -------
     RelocationResult
         Saved source, residual, receiver-geometry and posterior sample tables.
-        ``plot_velocity_model`` can reopen the SFile grid using saved metadata."""
+        ``load_relocation`` can reopen it."""
     out = _path(output_dir)
     if (out/"latest.json").is_file() and not (out/"location.json").is_file():
         out = _path(json.loads((out/"latest.json").read_text())["output_dir"])
@@ -1887,15 +1215,7 @@ def relocate(
         model.persist(root/"velocity_models")  # DataFrame input remains reopenable.
         model_crs = model.model_crs.to_string()  # Actual projected working CRS.
     binary_dir = _nll_bin(nll_bin)
-    if _windows_host():
-        cache_root = _path(cache_dir) if cache_dir is not None else _default_wsl_cache()
-        if not re.match(r"^\\\\(?:wsl\.localhost|wsl\$)\\", str(cache_root), re.I):
-            raise ValueError("On Windows, cache_dir must be a WSL-native path, "
-                             "for example \\wsl.localhost\\Ubuntu\\home\\user\\auto_relocation_cache. "
-                             "Omit cache_dir for automatic selection.")
-        print(f"Native WSL travel-time cache: {cache_root}")
-    else:
-        cache_root = _path(cache_dir or root)
+    cache_root = _path(cache_dir or root)
     pick_settings = picks.settings if isinstance(picks, PickSelection) else None
     arrivals = (picks.arrivals if isinstance(picks, PickSelection) else picks).copy()
     required = {"station_id", "phase", "pick_time_utc", "sigma_s"}
@@ -1951,71 +1271,19 @@ def relocate(
                 pass
         with _grid_lock(grid.root):
             _build_time_fields(grid.root, grid.axes, grid.stations, binary_dir/"Grid2Time")
-            # On Windows, run NLLoc inside the Linux-ext4 cache, not through
-            # /mnt/c or /mnt/d. Only compact native results go back to OUTPUT.
-            native_root = (cache_root/"runs"/event["event_id"]/label
-                           if _windows_host() else run_root/"native")
+            native_root = run_root/"native"
             hyp = _run_location(native_root, event["event_id"], grid.root, grid.axes, grid.search_axes,
                                 usable, binary_dir/"NLLoc", opts, surface=np.load(grid.root/"surface.npy"))
             parsed = _read_location(hyp)
-            if _windows_host():
-                out = run_root/"native"/hyp.parent.name
-                out.mkdir(parents=True, exist_ok=True)
-                for source in (hyp, hyp.with_suffix(".scat"), hyp.parent/"locate.in",
-                               hyp.parent/"locate.in.log"):
-                    if source.is_file():
-                        shutil.copy2(source, out/source.name)
-                hyp = out/hyp.name
             result = _save_location(hyp.parent, event, grid, usable, arrivals.loc[outside], parsed, hyp,
                                     opts, pick_settings)
         _write_json(latest, {"output_dir": str(result.output_dir), "signature": signature})
     return result, grid
 
 
-def test_nonlinloc(nll_bin=None):
-    """Exercise both native binaries on an off-node homogeneous source."""
-    binary = _nll_bin(nll_bin)
-    axes = (np.arange(-16., 16.5, .5), np.arange(-16., 16.5, .5), np.arange(-1., 21., .5))
-    search = (axes[0][4:-4], axes[1][4:-4], axes[2][3:-4])
-    stations = pd.DataFrame([
-        ("TST01", -11., 3., -.2), ("TST02", -6.5, 11.1, -.5), ("TST03", 4.1, 12.5, 0.),
-        ("TST04", 12.3, 7., 0.), ("TST05", 9.1, -10.2, -.2), ("TST06", -6.8, -10.6, 0.),
-    ], columns=["station_id", *_STATION_AXES])
-    truth = np.array([1.35, -1.14, 7.63])
-    origin = UTCDateTime("2020-01-01T00:00:54.328610Z")
-    if _windows_host():
-        temp_root = _default_wsl_cache()/"tests"
-        temp_root.mkdir(parents=True, exist_ok=True)
-    else:
-        temp_root = None
-    with tempfile.TemporaryDirectory(dir=temp_root) as tmp:
-        out = Path(tmp)
-        (out/"model").mkdir()
-        rows = []
-        for phase, speed in (("P", 6.), ("S", 3.5)):
-            path = _model_buffer(out, phase)
-            path.with_suffix(".hdr").write_text(f"{_grid_geometry(axes)} SLOW_LEN FLOAT\nTRANSFORM  NONE\n")
-            np.full(tuple(map(len, axes)), .5/speed, dtype="<f4").tofile(path)
-            for r in stations.itertuples():
-                time = np.linalg.norm(truth-[r.x_km, r.y_km, r.z_km])/speed
-                rows.append((r.station_id, phase, str(origin+time), .15))
-        arrivals = pd.DataFrame(rows, columns=["station_id", "phase", "pick_time_utc", "sigma_s"])
-        _build_time_fields(out, axes, stations, binary/"Grid2Time")
-        hyp = _run_location(out, "installation_test", out, axes, search, arrivals,
-                            binary/"NLLoc", NonLinLocOptions(model_sigma_s=.025))
-        result = _read_location(hyp)
-    offset = float(np.linalg.norm(result["xyz"]-truth))
-    time_error = abs(result["origin"]-origin)
-    if (offset >= .15 or time_error >= .05 or result["nphases"] != len(arrivals)
-            or np.linalg.eigvalsh(result["covariance"]).min() <= 0):
-        raise RuntimeError(f"Installation test failed: {offset:.3f} km, {time_error:.4f} s.")
-    return dict(location_error_km=offset, origin_error_s=time_error, probability_samples=len(result["scatter"]))
-
-
 # Plotting uses the same station, model and covariance coordinates as the run.
 _BLUE = "#236ba4"
 _RED = "#b84630"
-_GREEN = "#167d78"
 _INK = "#263746"
 _PHASE_COLOR = {"P": _BLUE, "S": _RED}
 _FIGURE_STYLE = {
@@ -2035,83 +1303,6 @@ def _save_figure(fig, folder, stem, formats):
     folder.mkdir(parents=True, exist_ok=True)
     for ext in formats:
         fig.savefig(folder/f"{stem}.{ext}", dpi=240, bbox_inches="tight", pad_inches=.08)
-
-
-def plot_picks(
-    phase_result: PhaseNetResult, selection: PickSelection, *, output_dir=None, station_ids=None,
-    stations_per_page=10, formats=("png", "pdf"),
-):
-    """Draw selected three-component records with TauP, candidates and picks.
-    
-    Shows vertical time markers for 1D TauP reference times, all PhaseNet
-    candidates, accepted picks and downweighted candidates. Each component is
-    scaled independently for legibility. By default each page shows ten
-    stations in five rows and two columns (set ``stations_per_page=12`` for
-    six rows). ``station_ids`` restricts visible panels. Returns a list of Matplotlib
-    figures and saves files when ``output_dir`` is set. ``formats`` controls
-    extensions, e.g. ``('png',)``. Raw waveform values are not changed."""
-    import matplotlib.pyplot as plt
-    from matplotlib.lines import Line2D
-
-    stations = phase_result.stations.sort_values(["distance_km", "station_id"])
-    if station_ids is not None:
-        stations = stations.loc[stations.station_id.isin(station_ids)]
-    if stations_per_page < 1:
-        raise ValueError("stations_per_page must be positive.")
-    figures = []
-    for start in range(0, len(stations), stations_per_page):
-        page = stations.iloc[start:start+stations_per_page]
-        ncols = min(len(page), 2)
-        nrows = math.ceil(len(page)/ncols)
-        with plt.rc_context(_FIGURE_STYLE):
-            fig, axs = plt.subplots(nrows, ncols, figsize=(5.15*ncols, 1.47*nrows+.55),
-                                    squeeze=False, layout="constrained")
-            for ax, row in zip(axs.flat, page.itertuples()):
-                sid = row.station_id
-                stream = read(str(phase_result.input_dir/f"{sid}.mseed"), format="MSEED")
-                chosen = selection.arrivals.loc[selection.arrivals.station_id.eq(sid)]
-                candidates = selection.candidates.loc[selection.candidates.station_id.eq(sid)]
-                pred = selection.predictions.loc[selection.predictions.station_id.eq(sid)]
-                with_times = pred.loc[np.isfinite(pred.taup_tt_s)]
-                reference = UTCDateTime(selection.settings["reference_origin_utc"])
-                times = [*with_times.taup_tt_s, *chosen.time_from_reference_s]
-                first = min(times)-10. if times else min(tr.stats.starttime-reference for tr in stream)
-                last = max(times)+14. if times else max(tr.stats.endtime-reference for tr in stream)
-                for level, comp in zip((2, 1, 0), "ZNE"):
-                    tr = stream.select(channel=f"*{comp}")[0]
-                    time = tr.times()+(tr.stats.starttime-reference)
-                    use = (time >= first) & (time <= last)
-                    if use.any():
-                        data = tr.data[use].astype(float)
-                        data -= np.median(data)
-                        norm = max(float(np.quantile(abs(data), .99)), 1e-15)
-                        ax.plot(time[use], level+.42*np.clip(data/norm, -1., 1.), color=_INK,
-                                lw=.55, rasterized=len(data) > 6000)
-                for p in with_times.itertuples():
-                    ax.axvline(p.taup_tt_s, ls=":", color=_PHASE_COLOR[p.phase], lw=1.05)
-                for p in candidates.itertuples():
-                    if first <= p.time_from_reference_s <= last and not p.selected:
-                        ax.axvline(p.time_from_reference_s, color=_PHASE_COLOR[p.phase], lw=.65, alpha=.25)
-                for p in chosen.itertuples():
-                    ax.axvline(p.time_from_reference_s, color=_PHASE_COLOR[p.phase], lw=1.15,
-                               ls="--" if p.screening == "downweighted" else "-")
-                ax.set(xlim=(first, last), ylim=(-.48, 2.48), yticks=[0, 1, 2], yticklabels=["E", "N", "Z"])
-                ax.set_title(f"{sid}  ·  {row.channel_prefix}  ·  {row.distance_km:.0f} km", loc="left")
-                ax.tick_params(axis="both", length=2.5)
-                ax.grid(axis="x", color="#e6ebef", linewidth=.55)
-            for ax in list(axs.flat)[len(page):]:
-                ax.remove()
-            handles = [
-                Line2D([], [], color=_BLUE, label="P"), Line2D([], [], color=_RED, label="S"),
-                Line2D([], [], color=_INK, ls=":", label="TauP"),
-                Line2D([], [], color=_INK, alpha=.25, label="Other candidate"),
-                Line2D([], [], color=_INK, ls="--", label="Downweighted"),
-            ]
-            fig.legend(handles=handles, loc="outside upper center", ncol=5, fontsize=8)
-            fig.supxlabel("Time from input origin (s)")
-            _save_figure(fig, output_dir, f"phase_picks_{len(figures)+1:02}", formats)
-        figures.append(fig)
-    return figures
 
 
 def _ellipse(mean, cov, axes, level):
@@ -2392,151 +1583,6 @@ def plot_relocation(result: RelocationResult, *, output_dir=None, formats=("png"
     return plot_relocation_geographic(result, output_dir=output_dir, formats=formats)
 
 
-def plot_velocity_model(
-    result: RelocationResult, grid: TravelTimeGrid | None = None, *, phase="S", slice_depth_km=None,
-    output_dir=None, formats=("png", "pdf"),
-):
-    """Plot model velocity slices (native SFile or interpolated CSV) and source.
-
-    ``phase='P'`` displays Vp; ``phase='S'`` (default) displays Vs. The two
-    horizontal panels show physical depths of 0 km and the fitted hypocentral
-    depth, or ``slice_depth_km`` when specified. Native SFile slices use HDF5
-    hyperslabs; tabular models interpolate just the plotted footprint. Neither
-    uses the coarser NonLinLoc travel-time buffer.
-    No velocity is fabricated above topography: such cells are grey/transparent.
-    The 3D illustration decimates native horizontal nodes to at most 65 per
-    direction to keep rendering practical, while both 2D panels remain native.
-    Stations, 95% Gaussian ellipses and the north arrow are included. ``grid``
-    defaults to reopening the saved travel-grid metadata. Returns a figure and
-    writes selected formats (PNG by the wrapper default). Depths are absolute
-    positive-down kilometres, not depths below local terrain. Native SW4
-    displays use y horizontally and x vertically to preserve geographic
-    handedness; tabular models use projected east/north.
-    """
-    import matplotlib.pyplot as plt
-    from matplotlib.colors import Normalize
-    from matplotlib.lines import Line2D
-    from matplotlib.cm import ScalarMappable
-
-    if phase not in _PHASES:
-        raise ValueError("phase must be 'P' or 'S'.")
-    grid = grid or _reopen_grid(result.summary, result.stations)
-    from matplotlib.ticker import MaxNLocator
-
-    ref, xyz, mean, cov = _location_points(result)
-    xg, yg, zg = grid.axes
-    h = grid.spacing_km
-    depths = [0., float(xyz[2] if slice_depth_km is None else slice_depth_km)]
-    if min(depths) < zg[0] or max(depths) > zg[-1]:
-        raise ValueError("Requested display depths must fall within the travel-time grid.")
-
-    # Plot native material values, not an interpolated image of the coarser
-    # travel-time buffer. Its artificial above-surface extension is NOT shown.
-    with _open_velocity_model(grid.model_sfile, grid.model_crs) as model:
-        bounds = (xg[0]*1000., xg[-1]*1000., yg[0]*1000., yg[-1]*1000.)
-        native = [model.horizontal_slice("vp" if phase == "P" else "vs",
-                                         depth_m=depth*1000., bounds_xy_m=bounds)
-                  for depth in depths]
-        azimuth = np.deg2rad(float(model.true_azimuth(ref[0]*1000., ref[1]*1000.)))
-    x, y = native[0]["x_m"]/1000., native[0]["y_m"]/1000.
-    pixel = native[0]["spacing_m"]/1000.
-    custom = isinstance(grid.model_sfile, VelocityModel3D)
-    x_label, y_label = ("Projected east", "Projected north") if custom else ("SW4 x", "SW4 y")
-    slices = [item["values"]/1000. for item in native]
-    finite = np.concatenate([a[np.isfinite(a)] for a in slices])
-    if finite.size == 0:
-        raise ValueError("No physical SFile material is present at the requested display depths.")
-    vmin, vmax = np.quantile(finite, [.02, .98])
-    if vmax <= vmin:
-        vmin, vmax = vmin-.1, vmax+.1
-    norm = Normalize(vmin, vmax, clip=True)
-    cmap = plt.get_cmap("viridis").copy()
-    cmap.set_bad(color="#e8ebef")
-    stations = result.stations.loc[result.stations.used_in_location.eq(True)]
-    xs, ys = stations.x_km-ref[0], stations.y_km-ref[1]
-    x, y = x-ref[0], y-ref[1]
-    xyz, mean = xyz-np.r_[ref[:2], 0.], mean-np.r_[ref[:2], 0.]
-    north_direction = np.array([np.cos(azimuth), -np.sin(azimuth)])
-    if not custom:
-        # Display SW4 y horizontally and x vertically, including all points
-        # and covariance axes. Keep the native solver/grid unchanged.
-        x, y = y, x
-        xs, ys = ys, xs
-        slices = [velocity.T for velocity in slices]
-        x_label, y_label = y_label, x_label
-        order = [1, 0, 2]
-        xyz, mean = xyz[order], mean[order]
-        cov = cov[np.ix_(order, order)]
-        north_direction = north_direction[::-1]
-    ellipse = _ellipse(mean, cov, (0, 1), .95)
-    with plt.rc_context(_FIGURE_STYLE):
-        fig = plt.figure(figsize=(11.1, 6.0), layout="constrained")
-        layout = fig.add_gridspec(2, 2, width_ratios=(.88, 1.45))
-        maps = [fig.add_subplot(layout[i, 0]) for i in (0, 1)]
-        ax3 = fig.add_subplot(layout[:, 1], projection="3d", proj_type="ortho", computed_zorder=False)
-        for ax, depth, velocity in zip(maps, depths, slices):
-            ax.imshow(np.ma.masked_invalid(velocity.T), origin="lower",
-                      extent=(x[0]-pixel/2., x[-1]+pixel/2.,
-                              y[0]-pixel/2., y[-1]+pixel/2.),
-                      interpolation="nearest", cmap=cmap, norm=norm, aspect="equal")
-            ax.scatter(xs, ys, marker="^", color="white", edgecolors=_INK, linewidths=.65, s=22)
-            ax.scatter(*xyz[:2], marker="*", color="#f1ad46", edgecolors=_INK, linewidths=.6, s=86)
-            ax.set(aspect="equal", ylabel=f"{y_label} from input (km)",
-                   xlim=(x[0], x[-1]), ylim=(y[0], y[-1]))
-            ax.set_title("Sea level · 0 km" if depth == 0. else f"Depth · {depth:.1f} km", loc="left")
-        # North expressed in the rotated SW4 axes; equal scales preserve the direction.
-        length = .105*min(np.ptp(x), np.ptp(y))
-        start = np.array([x[0]+.15*np.ptp(x), y[0]+.83*np.ptp(y)])
-        end = start + length*north_direction
-        maps[0].annotate("", xy=end, xytext=start,
-                         arrowprops=dict(arrowstyle="-|>", lw=1.1, color="white", shrinkA=0, shrinkB=0))
-        maps[0].text(*(end+.02*length), "N", color="white", va="bottom", ha="left", fontweight="bold")
-        maps[0].tick_params(labelbottom=False)
-        maps[1].set_xlabel(f"{x_label} from input (km)")
-
-        i, j = (np.unique(np.linspace(0, len(axis)-1, min(len(axis), 65), dtype=int))
-                for axis in (x, y))
-        xx, yy = np.meshgrid(x[i], y[j], indexing="ij")
-        for depth, velocity, alpha, order in zip(depths, slices, (.34, .73), (2, 1)):
-            ax3.plot_surface(xx, yy, np.full_like(xx, depth), facecolors=cmap(norm(velocity[np.ix_(i, j)])),
-                             alpha=alpha, linewidth=0, shade=False, antialiased=False,
-                             rasterized=True, zorder=order)
-        ax3.scatter(xs, ys, stations.z_km, marker="^", color="white", edgecolors=_INK, linewidths=.7,
-                    s=29, depthshade=False, zorder=5)
-        ax3.plot([xyz[0]]*2, [xyz[1]]*2, [0., xyz[2]], ls=":", color=_INK, lw=1, zorder=3)
-        ax3.plot(ellipse[:, 0], ellipse[:, 1], np.full(len(ellipse), mean[2]), color=_INK, lw=1, zorder=4)
-        ax3.scatter(*xyz, marker="*", color="#f1ad46", edgecolors=_INK, linewidths=.7, s=114,
-                    depthshade=False, zorder=6)
-        for pair in ((0, 2), (1, 2)):
-            e = _ellipse(mean, cov, pair, .95)
-            view = np.broadcast_to(mean, (len(e), 3)).copy()
-            view[:, list(pair)] = e
-            ax3.plot(*view.T, color=_INK, lw=.9, ls="--", zorder=4)
-        ztop = min(float(stations.z_km.min()), 0., float(xyz[2]))-max(2., h)
-        zbottom = max(max(depths), float(xyz[2])+2.5*math.sqrt(cov[2, 2]))+max(3., h)
-        ax3.set(xlabel=f"{x_label} (km)", ylabel=f"{y_label} (km)",
-                xlim=(x[0], x[-1]), ylim=(y[0], y[-1]), zlim=(zbottom, ztop))
-        ax3.text2D(.92, .67, "Depth (km)", transform=ax3.transAxes,
-                   rotation=90, ha="center", va="center", fontsize=8)
-        ax3.zaxis.set_major_locator(MaxNLocator(5))
-        ax3.set_box_aspect((np.ptp(x), np.ptp(y), zbottom-ztop), zoom=1.04)
-        ax3.view_init(elev=26, azim=-58)
-        ax3.tick_params(labelsize=8, pad=1)
-        ax3.set_title("Orthographic view", loc="left")
-        fig.colorbar(ScalarMappable(norm=norm, cmap=cmap), ax=maps, label=f"V{phase.lower()} (km/s)",
-                     pad=.04, fraction=.05, extend="both")
-        ax3.legend(handles=[
-            Line2D([], [], marker="^", markerfacecolor="white", markeredgecolor=_INK, ls="", label="Used station"),
-            Line2D([], [], marker="*", markerfacecolor="#f1ad46", markeredgecolor=_INK, ls="", label="Hypocentre"),
-            Line2D([], [], color=_INK, lw=1., label="95% Gaussian ellipses"),
-        ], loc="upper center", bbox_to_anchor=(.53, -.025), ncol=3, fontsize=7)
-        source_label = "Interpolated CSV velocities" if custom else "Native SFile velocities"
-        fig.suptitle(f"{result.summary['event_id']}  |  {source_label} "
-                     f"(plot dx={pixel:g} km; travel grid={h:g} km)", fontweight="bold")
-        _save_figure(fig, output_dir or result.output_dir, f"velocity_sections_{phase.lower()}", formats)
-    return fig
-
-
 def plot_residuals(result: RelocationResult, *, output_dir=None, formats=("png", "pdf")):
     """Draw used P/S observed-minus-predicted residuals in seconds.
     
@@ -2627,72 +1673,6 @@ def standardised_residuals(result: RelocationResult) -> pd.DataFrame:
     return frame
 
 
-def plot_sample_uncertainty(result: RelocationResult, *, output_dir=None, formats=('png',)):
-    """Plot sampled east/north/depth marginals and the 3D Gaussian-CDF check."""
-    import matplotlib.pyplot as plt
-    from scipy.stats import chi2, norm
-    loc = _local_location_statistics(result)
-    pts, mean, cov = (np.asarray(loc[k],float) for k in ('samples','mean','covariance'))
-    with plt.rc_context(_FIGURE_STYLE):
-        fig, axs = plt.subplots(2, 2, figsize=(10.2,7.1), layout='constrained')
-        for j, ax in enumerate(axs.flat[:3]):
-            x = pts[:,j]
-            ax.hist(x, bins='auto', density=True, color=_BLUE, alpha=.4, label='NonLinLoc samples')
-            sig = float(np.sqrt(max(0., cov[j,j])))
-            if sig > 0:
-                xx = np.linspace(x.min(), x.max(), 200)
-                ax.plot(xx, norm.pdf(xx, mean[j], sig), color=_RED, lw=1.4, label='Gaussian')
-            for bound in np.quantile(x, (.025,.975)):
-                ax.axvline(bound, color=_INK, lw=1., ls=':')
-            ax.set(xlabel=f"{('East','North','Depth')[j]} (km)", ylabel='Density')
-            ax.grid(alpha=.15)
-        axs.flat[0].legend(fontsize=8)
-        ax = axs.flat[3]
-        eig, vec = np.linalg.eigh(cov)
-        if eig.min() > 0:
-            d2 = np.sort(np.sum(((pts-mean)@vec)**2/eig, axis=1))
-            ax.step(d2, np.arange(1,len(d2)+1)/len(d2), where='post',
-                    color=_BLUE, label='Empirical PDF')
-            xx = np.linspace(0, max(1.,np.quantile(d2,.99)),200)
-            ax.plot(xx, chi2.cdf(xx,3), color=_RED, label='Gaussian χ²(3)')
-            ax.set_xlim(0,xx[-1]); ax.legend(fontsize=8)
-        ax.set(xlabel='Squared Mahalanobis distance', ylabel='Cumulative fraction')
-        ax.grid(alpha=.15)
-        fig.suptitle(f"{result.summary['event_id']} | PDF sample diagnostics", weight='bold')
-        _save_figure(fig, output_dir or result.output_dir, 'sample_uncertainty', formats)
-    return fig
-
-
-def plot_residual_diagnostics(result: RelocationResult, *, output_dir=None, formats=('png',)):
-    """Plot nominal standardised P/S residuals versus distance and azimuth.
-
-    Grey ±2 reference lines are visual guides, not calibrated thresholds for
-    correlated model errors or EDT location methods.
-    """
-    import matplotlib.pyplot as plt
-    data = standardised_residuals(result).loc[lambda x:x.used].copy()
-    station = result.stations.set_index('station_id')
-    data['distance_km'] = data.station_id.map(station.distance_km)
-    hyp = result.fixed_source
-    az = {sid:gps2dist_azimuth(hyp['latitude'], hyp['longitude'],r.station_lat,r.station_lon)[1]
-          for sid,r in station.iterrows()}
-    data['azimuth_deg'] = data.station_id.map(az)
-    with plt.rc_context(_FIGURE_STYLE):
-        fig, axs = plt.subplots(1,2,figsize=(10.3,3.5),layout='constrained')
-        for ax,xkey,xlabel in zip(axs,('distance_km','azimuth_deg'),('Distance (km)','Azimuth (°)')):
-            for phase in _PHASES:
-                p = data.loc[data.phase.eq(phase)]
-                ax.scatter(p[xkey],p.nominal_standardised_residual,
-                           label=phase,color=_PHASE_COLOR[phase],alpha=.85,s=26)
-            ax.axhline(0,color=_INK,lw=1)
-            for limit in (-2.,2.):ax.axhline(limit,color='#8c9aa5',lw=.85,ls='--')
-            ax.set(xlabel=xlabel,ylabel='Residual / nominal σ' if ax is axs[0] else '')
-            ax.grid(alpha=.15)
-        axs[0].legend()
-        fig.suptitle(f"{result.summary['event_id']} | Nominal standardised residuals",weight='bold')
-        _save_figure(fig,output_dir or result.output_dir,'residual_diagnostics',formats)
-    return fig
-
 # ---------- Leave-one-station-out sensitivity (no new Grid2Time fields) ----------
 
 _JACKKNIFE_COLUMNS = (
@@ -2756,233 +1736,3 @@ def load_jackknife(output_dir, *, baseline=None) -> JackknifeResult:
     return JackknifeResult(out, baseline, frame)
 
 
-def jackknife_relocation(baseline: RelocationResult, grid: TravelTimeGrid, *,
-                         stations=None, output_dir=None, reuse=True, on_error='continue') -> JackknifeResult:
-    """Repeat NonLinLoc omitting all P/S picks of one station at a time.
-
-    **No waveforms, PhaseNet or 3D slowness/travel-time grids are regenerated.**
-    The baseline time fields, model, search bounds and location options are
-    reused. Each case has a content-keyed manifest; successful cases can be
-    resumed after interruption. Minimum-N-pick gates are enforced independently
-    per case. Individual native location runs may still take substantial time.
-
-    Parameters
-    ----------
-    baseline : RelocationResult
-        Already-fitted all-station result, retained unmodified.
-    grid : TravelTimeGrid
-        In-memory grid returned by the *same* baseline ``relocate`` call.
-    stations : iterable of exact station IDs, optional
-        Subset of used stations to omit; None runs all available stations.
-    output_dir : path or None
-        Defaults to ``OUTPUT/<run_label>/jackknife`` next to ``latest.json``.
-    reuse : bool
-        Reuse completed matching cases after validating their manifest.
-    on_error : {'continue', 'raise'}
-        Keep a failed/skipped entry or stop on native failures.
-
-    Returns
-    -------
-    JackknifeResult
-        ``.cases`` includes station, residual RMS, omitted-station shifts,
-        status and saved paths; ``.best`` and ``.best_event`` give the lowest
-        in-sample RMS alternative, not a preferred unbiased estimate.
-    """
-    if on_error not in ('continue','raise'):
-        raise ValueError("on_error must be 'continue' or 'raise'.")
-    base = baseline.summary
-    if str(grid.root) != str(base['travel_time_cache']):
-        raise ValueError('Jackknife grid is not the baseline travel-time cache.')
-    expected = base.get('velocity_model_identity')
-    actual = _velocity_model_identity(grid.model_sfile)
-    if expected is not None and actual != expected:
-        raise ValueError('Jackknife velocity model differs from baseline.')
-    if expected is None and str(grid.model_sfile) != str(base['sfile']):
-        raise ValueError('Jackknife velocity model differs from baseline.')
-    used = baseline.arrivals.loc[baseline.arrivals.used.eq(True)].copy()
-    if used.empty:
-        raise ValueError('Baseline location has no used P/S picks.')
-    ids = sorted(used.station_id.unique())
-    if stations is None:
-        drops = ids
-    else:
-        drops = sorted(set([stations] if isinstance(stations,str) else stations))
-        invalid = sorted(set(drops)-set(ids))
-        if invalid:
-            raise ValueError(f'Jackknife station(s) absent from used arrivals: {invalid}')
-    if not drops:
-        raise ValueError('Specify at least one station for the jackknife.')
-    opts = _location_options(NonLinLocOptions(**base['nonlinloc_options']))
-    out = _path(output_dir) if output_dir is not None else baseline.output_dir.parents[1]/'jackknife'
-    out.mkdir(parents=True,exist_ok=True)
-    original = _event(base['reference_event'])
-    base_origin = UTCDateTime(baseline.fixed_source['origin_time'])
-    base_loc = _local_location_statistics(baseline)['fit']
-    surface_path = grid.root/'surface.npy'
-    if not surface_path.is_file():
-        raise FileNotFoundError(f'Missing cached travel-grid surface: {surface_path}')
-    surface = np.load(surface_path)
-    # Keep station_id as a column: _valid_time_field() checks the header's
-    # receiver ID and coordinates via attributes of this Series.
-    receiver = grid.stations.set_index('station_id', drop=False)
-    if not set(ids) <= set(receiver.index):
-        raise ValueError('Baseline used receivers differ from cached travel-grid stations.')
-
-    def record(item, drop, signature):
-        source = item.fixed_source
-        enu = _local_location_statistics(item)['fit']
-        delta = enu-base_loc
-        return dict(drop_station=drop, status='ok', rms_s=float(item.summary['rms_residual_s']),
-            n_stations=len(item.summary['used_stations']), n_arrivals=int(item.summary['used_arrivals']),
-            east_shift_km=float(delta[0]), north_shift_km=float(delta[1]),
-            horizontal_shift_km=float(np.hypot(*delta[:2])),
-            depth_shift_km=float(delta[2]), total_shift_km=float(np.linalg.norm(delta)),
-            origin_shift_s=float(UTCDateTime(source['origin_time'])-base_origin),
-            output_dir=str(item.output_dir), signature=signature, message='')
-
-    rows = []
-    for index, drop in enumerate(drops, 1):
-        case = out/_identifier(drop)
-        case.mkdir(parents=True,exist_ok=True)
-        # The baseline arrival table is the *output* of an earlier NLLoc run.
-        # Remove its fitted phase fields before a leave-one-out location: the
-        # new .hyp provides fresh fitted_tt_s/residual_s/nll_weight/used values.
-        # Otherwise, _save_location() merges duplicate `used` columns as
-        # used_x/used_y and raises KeyError('used') after a successful NLLoc run.
-        baseline_fit_fields = ('fitted_tt_s', 'residual_s', 'nll_weight',
-                               'used', 'use_status')
-        remaining = (used.loc[used.station_id.ne(drop)]
-                     .drop(columns=list(baseline_fit_fields), errors='ignore')
-                     .sort_values(['station_id', 'phase']).copy())
-        key = _key(dict(event=original, grid=str(grid.root), model=_velocity_model_identity(grid.model_sfile),
-                        baseline_output=str(baseline.output_dir), search=base['search_bounds_sw4_km'],
-                        opts=asdict(opts), remaining=remaining.to_json(orient='records'),
-                        station=drop, binary=_file_id(grid.binary_dir/'NLLoc')))
-        cached = case/'case.json'
-        item = None
-        if reuse and cached.is_file():
-            try:
-                saved = json.loads(cached.read_text())
-                if saved.get('signature') == key:
-                    item = load_relocation(saved['output_dir'])
-                    if (not (item.output_dir/'fixed_source.json').is_file()
-                            or not _path(item.summary['nonlinloc_hyp']).is_file()):
-                        item = None
-            except (OSError, ValueError, KeyError, TypeError):
-                item = None
-        if item is None:
-            counts = (len(remaining), remaining.station_id.nunique(), int(remaining.phase.eq('S').sum()))
-            if counts[0] < opts.min_picks or counts[1] < opts.min_stations or counts[2] < opts.min_s_picks:
-                rows.append(dict(drop_station=drop,status='skipped',rms_s=None,
-                                 message=f'Too few picks/stations/S: {counts}',signature=key))
-                print(f'Jackknife {index}/{len(drops)} | {drop}: skipped (minimum pick gate)',flush=True)
-                continue
-            try:
-                # Never request Grid2Time: require valid pre-existing time fields.
-                for row in remaining[['station_id','phase']].drop_duplicates().itertuples(index=False):
-                    if not _valid_time_field(_time_prefix(grid.root,row.phase,row.station_id),
-                                             grid.axes,receiver.loc[row.station_id]):
-                        raise FileNotFoundError(f'Missing or inconsistent cached 3D time field: {row.phase} {row.station_id}')
-                work = (grid.root/'jackknife_runs'/base['event_id']/drop
-                        if _windows_host() else case/'native')
-                with _grid_lock(case):
-                    hyp = _run_location(work, base['event_id'], grid.root,grid.axes,grid.search_axes,
-                                        remaining,grid.binary_dir/'NLLoc',opts,surface=surface)
-                    parsed = _read_location(hyp)
-                    if _windows_host():
-                        destination = case/'native'/hyp.parent.name
-                        destination.mkdir(parents=True,exist_ok=True)
-                        for original_file in (hyp,hyp.with_suffix('.scat'),hyp.parent/'locate.in',
-                                              hyp.parent/'locate.in.log'):
-                            if original_file.is_file():
-                                shutil.copy2(original_file,destination/original_file.name)
-                        hyp = destination/hyp.name
-                    item = _save_location(hyp.parent,original,grid,remaining,
-                                          pd.DataFrame(columns=remaining.columns),parsed,hyp,opts,
-                                          baseline.summary.get('pick_screen'))
-                    _write_json(cached,dict(signature=key,output_dir=str(item.output_dir)))
-            except Exception as exc:
-                rows.append(dict(drop_station=drop,status='failed',rms_s=None,
-                                 message=f'{type(exc).__name__}: {exc}',signature=key))
-                print(f'Jackknife {index}/{len(drops)} | {drop}: FAILED ({type(exc).__name__}): {exc}',flush=True)
-                if on_error == 'raise':
-                    _write_json(out/'jackknife.json',dict(baseline_output_dir=str(baseline.output_dir),cases=rows))
-                    raise
-                continue
-        rows.append(record(item,drop,key))
-        print(f'Jackknife {index}/{len(drops)} | drop {drop} | RMS {item.summary["rms_residual_s"]:.3f} s',flush=True)
-        _write_json(out/'jackknife.json',dict(baseline_output_dir=str(baseline.output_dir),cases=rows))
-    _write_json(out/'jackknife.json',dict(baseline_output_dir=str(baseline.output_dir),cases=rows))
-    # Keep a stable output schema even when every case was skipped/failed.
-    # This makes the diagnostic table usable rather than hiding root causes
-    # behind a pandas KeyError for absent shift columns.
-    frame = pd.DataFrame(rows).reindex(columns=_JACKKNIFE_COLUMNS)
-    frame.to_csv(out/'jackknife_cases.csv',index=False)
-    return JackknifeResult(out,baseline,frame)
-
-
-def plot_jackknife(jackknife: JackknifeResult, *, output_dir=None, formats=('png',)):
-    """Compare each leave-one-station-out solution with the fixed baseline.
-
-    Top panels: 95% 2D Gaussian marginal ellipses and relocated hypocentres
-    in geographic east/north/depth (grey = omitted-station locations,
-    orange = minimum *in-sample RMS*, dark = all stations). Bottom panels:
-    changes relative to the baseline in horizontal distance and depth.
-    All 2D ellipses remain conditional covariance approximations, not joint
-    3D credible regions. The minimum-RMS solution is diagnostic only.
-    """
-    import matplotlib.pyplot as plt
-    from matplotlib.lines import Line2D
-    baseline = jackknife.baseline
-    loc = _local_location_statistics(baseline)
-    good = jackknife.cases.loc[jackknife.cases.status.eq('ok')].copy()
-    if good.empty:
-        raise ValueError('No successful jackknife locations to plot.')
-    best_row = jackknife.best_row
-    best_station = best_row.drop_station if best_row is not None else None
-    locations = []
-    for row in good.itertuples():
-        item = load_relocation(row.output_dir)
-        locations.append((row.drop_station,_local_location_statistics(item)))
-    panels = ((0,1),(0,2),(1,2))
-    labels = ('East of input (km)','North of input (km)','Depth (km, positive down)')
-    with plt.rc_context(_FIGURE_STYLE):
-        fig = plt.figure(figsize=(12.5,8.3),layout='constrained')
-        gs = fig.add_gridspec(2,6,height_ratios=(1.25,.75))
-        for col,pair in enumerate(panels):
-            ax = fig.add_subplot(gs[0,2*col:2*col+2]); i,j=pair
-            for station,d in locations:
-                color = '#c08730' if station == best_station else '#a1adb6'
-                ax.plot(*_ellipse(d['mean'],d['covariance'],pair,.95).T,
-                        color=color,lw=1.05,alpha=.82 if station==best_station else .32)
-                ax.scatter(d['fit'][i],d['fit'][j],marker='o',s=16,
-                           color=color,alpha=.9 if station==best_station else .4,zorder=3)
-            ax.plot(*_ellipse(loc['mean'],loc['covariance'],pair,.95).T,color=_INK,lw=1.7)
-            ax.scatter(loc['fit'][i],loc['fit'][j],marker='*',color=_RED,s=115,zorder=5)
-            ax.set(xlabel=labels[i],ylabel=labels[j],
-                   title=('Map view','East–depth','North–depth')[col],
-                   aspect='equal' if j==1 else 'auto')
-            if j==2:ax.invert_yaxis()
-            if col==2:ax.set_ylabel('')
-            ax.grid(alpha=.18)
-        good = good.sort_values('horizontal_shift_km',ascending=False)
-        x=np.arange(len(good))
-        colours=['#c08730' if sid==best_station else '#9eacb7' for sid in good.drop_station]
-        for ax,field,title in ((fig.add_subplot(gs[1,:3]),'horizontal_shift_km',
-                                'Horizontal shift from baseline (km)'),
-                               (fig.add_subplot(gs[1,3:]),'depth_shift_km',
-                                'Depth change from baseline (km)')):
-            ax.bar(x,good[field].to_numpy(float),color=colours,width=.75)
-            ax.axhline(0,color=_INK,lw=.9)
-            ax.set(xticks=x,xticklabels=good.drop_station, ylabel=title)
-            ax.tick_params(axis='x',labelrotation=65,labelsize=7)
-            ax.grid(axis='y',alpha=.18)
-        handles=[Line2D([],[],marker='*',color=_RED,ls='',label='All-station baseline'),
-                 Line2D([],[],color=_INK,label='Baseline 95% marginal'),
-                 Line2D([],[],color='#a1adb6',label='Station omitted (95%)'),
-                 Line2D([],[],color='#c08730',label=f'Minimum RMS: drop {best_station}')]
-        fig.legend(handles=handles,loc='outside lower center',ncol=4,fontsize=8)
-        fig.suptitle(f"{baseline.summary['event_id']} | Leave-one-station-out location sensitivity",
-                     fontsize=13,fontweight='bold')
-        _save_figure(fig,output_dir or jackknife.output_dir,'jackknife_summary',formats)
-    return fig

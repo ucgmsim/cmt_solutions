@@ -8,12 +8,7 @@ import pytest
 from obspy import Trace, UTCDateTime
 from obspy.core.inventory import Channel, Inventory, Network, Site, Station
 
-from auto_cmt.relocate_event import (
-    event_dict,
-    find_stationxml,
-    load_nzgmdb_picks,
-    relocation_radius_km,
-)
+from auto_cmt.relocate_event import event_dict, find_stationxml, load_nzgmdb_picks
 
 ORIGIN = UTCDateTime("2026-11-26T05:32:27.7Z")
 EVENT_ROW = pd.Series(
@@ -143,20 +138,6 @@ def test_load_nzgmdb_picks(nzgmdb_event: tuple):
         ("NZ.BBB.10", "S"),
     ]
     assert picks["time_from_reference_s"].iloc[0] == pytest.approx(30.0)
-
-
-def test_relocation_radius(nzgmdb_event: tuple):
-    """The notebook's magnitude based radius, and stations beyond it are skipped."""
-    assert relocation_radius_km(6.65) == pytest.approx(988, abs=1)
-    assert relocation_radius_km(5.0) == pytest.approx(390, abs=1)
-    # Below the tabulated range the M3.5 radius is used
-    assert relocation_radius_km(2.8) == relocation_radius_km(3.5)
-
-    phase_ffp, xml_dir, mseed_dir = nzgmdb_event
-    with pytest.raises(ValueError, match="No usable NZGMDB records"):
-        load_nzgmdb_picks(
-            event_dict(EVENT_ROW), phase_ffp, xml_dir, mseed_dir, max_radius_km=10.0
-        )
 
 
 def test_unscored_pick_dropped(nzgmdb_event: tuple):

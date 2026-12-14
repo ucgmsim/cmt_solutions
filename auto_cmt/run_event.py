@@ -1,8 +1,7 @@
 """
-Run the BayesISOLA 0.4 CMT for one event: relocated start, collective jackknife baseline and automatic pruning.
+Run the CMT for one event: relocated start, collective jackknife baseline and automatic pruning.
 
-Settings follow the v0.4.0 notebook (auto_relocation_cmt_v040.ipynb). The
-baseline is one inversion with conventional and collective jackknife;
+The baseline is one BayesISOLA inversion with conventional and collective jackknife;
 ``auto_prune`` then tries at most two station-pruned trials and keeps the first
 acceptable one. cmt_solution.csv is written for the baseline as soon as it
 exists, then replaced by the selected solution.
@@ -57,7 +56,7 @@ SMALL_EVENT_BAND = (0.04, 0.08)
 LARGE_EVENT_BAND = (0.02, 0.05)
 LARGE_EVENT_MIN_MAG = 5.0
 
-V04_CMT_SETTINGS = {
+CMT_SETTINGS = {
     "gf_source": "axitra",
     "gf_options": None,
     "source_time_function": "step",
@@ -141,7 +140,7 @@ V04_CMT_SETTINGS = {
 
 def inversion_band(magnitude: float) -> tuple[float, float]:
     """
-    Get the inversion band of the v0.4 settings for a catalogue magnitude
+    Get the inversion band for a catalogue magnitude
 
     Parameters
     ----------
@@ -178,7 +177,7 @@ def depth_multipliers(depth_km: float, depth95_km: float | None) -> tuple[float,
     if depth95_km is None:
         return CATALOGUE_DEPTH_MULTIPLIERS
     depth_search = max(DEPTH95_FACTOR * depth95_km, MIN_DEPTH_SEARCH_KM)
-    cmt_depth = max(depth_km, V04_CMT_SETTINGS["min_depth_km"])
+    cmt_depth = max(depth_km, CMT_SETTINGS["min_depth_km"])
     return (
         max(0.0, 1.0 - depth_search / cmt_depth),
         max((depth_km + depth_search) / cmt_depth, 1.0 + 1.0 / cmt_depth),
@@ -307,7 +306,7 @@ def build_selection_df(
     return pd.DataFrame(rows)
 
 
-def run_cmt_v04(
+def run_event(
     event_row: pd.Series,
     output_dir: Path,
     velocity_model: Any,
@@ -318,7 +317,7 @@ def run_cmt_v04(
     vr_target: float = VR_TARGET,
 ) -> pd.DataFrame:
     """
-    Run the v0.4 baseline and automatic pruning for one event
+    Run the baseline and automatic pruning for one event
 
     Parameters
     ----------
@@ -368,11 +367,11 @@ def run_cmt_v04(
         str(event_row["datetime"]),
         float(event_row["lon"]),
         float(event_row["lat"]),
-        max(float(event_row["depth"]), V04_CMT_SETTINGS["min_depth_km"]),
+        max(float(event_row["depth"]), CMT_SETTINGS["min_depth_km"]),
         float(event_row["mag"]),
     )
     options = {
-        **deepcopy(V04_CMT_SETTINGS),
+        **deepcopy(CMT_SETTINGS),
         "client": FDSNClient(base_url=NRT_BASE_URL) if real_time else "GEONET",
         "output_dir": baseline_dir,
         "velocity_model": velocity_model,
@@ -392,7 +391,7 @@ def run_cmt_v04(
         "progress": False,
     }
     print(
-        f"\nv0.4 CMT: depth {args[4]:.1f} km x[{min_mult:.2f}, {max_mult:.2f}], "
+        f"\nCMT: depth {args[4]:.1f} km x[{min_mult:.2f}, {max_mult:.2f}], "
         f"band {freqmin}-{freqmax} Hz"
     )
 
@@ -434,7 +433,7 @@ def run_cmt_v04(
 
 
 @cli.from_docstring(app)
-def run_v04(
+def run(
     event_id: Annotated[str, typer.Argument()],
     event_csv_path: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
     output_dir: Annotated[Path, typer.Argument(file_okay=False)],
@@ -448,7 +447,7 @@ def run_v04(
     vr_target: Annotated[float, typer.Option()] = VR_TARGET,
 ) -> None:
     """
-    Run the BayesISOLA 0.4 baseline and automatic pruning for one event.
+    Run the relocated baseline and automatic pruning for one event.
 
     Parameters
     ----------
@@ -471,7 +470,7 @@ def run_v04(
     vr_target : float, optional
         Fractional VR above which pruning is skipped.
     """
-    run_cmt_v04(
+    run_event(
         load_event_row(event_id, event_csv_path),
         output_dir,
         build_nz_velocity_grid(nz_3dvm_path),

@@ -7,7 +7,7 @@
 
 ## 1. Prerequisites
 
-- Python 3.10+ and the packages in `requirements.txt`, including `BayesISOLA==0.4.0` and numpy < 2.5 (see [#29](https://github.com/ucgmsim/cmt_solutions/issues/29)).
+- Python 3.10+ and the packages in `requirements.txt`, including BayesISOLA and numpy < 2.5 (see [#29](https://github.com/ucgmsim/cmt_solutions/issues/29)).
 - An event CSV with a single row for the event, using the same columns as GeoNet's `earthquake_source_table.csv` (`evid`, `datetime`, `lat`, `lon`, `depth`, `mag`, and optionally `mag_type`).
 - A 3-D NZ velocity model CSV, used to build the station/path-specific 1-D Axitra models. `auto_cmt/nz3dvm_2p3.csv` is bundled with the repository and used by default — pass `--nz-3dvm-path` to use a different copy.
 
@@ -87,27 +87,28 @@ Each call writes the full BayesISOLA output plus `cmt_solution.csv` into its out
 - `cmt_solution.csv` — a flat one-row summary matching the GeoNet regional CMT catalogue column layout (`PublicID`, `Date`, `Latitude`, `Longitude`, `strike1/dip1/rake1`, `strike2/dip2/rake2`, `ML`, `Mw`, `Mo`, `CD`).
 
 
-## 2b. Production: relocated jackknife baseline and automatic pruning (`run_v04.py`)
+## 2b. Production: relocated jackknife baseline and automatic pruning (`run_event.py`)
 
-The settings of the v0.4.0 notebook (`auto_relocation_cmt_v040.ipynb`) are in `auto_cmt/run_v04.py`. One baseline runs with conventional and collective jackknife and reserve-station GFs, then `BayesISOLA.cmt_prune.auto_prune` tries at most two station-pruned trials and keeps the first one that is accepted (pruning is skipped above VR 0.70).
+`auto_cmt/run_event.py` is the production CMT. One baseline runs with conventional and collective jackknife and reserve-station GFs, then `BayesISOLA.cmt_prune.auto_prune` tries at most two station-pruned trials and keeps the first one that is accepted (pruning is skipped above VR 0.70). It starts from the relocated hypocentre (see [Auto relocation](Auto%20relocation.md)).
 
 ```bash
-# 1. Relocate from the NZGMDB picks of the event
-E=/scratch/SeismicNow/data/live_data/2026p889813
-python -m auto_cmt.relocate_event 2026p889813 $E/flatfiles/earthquake_source_table.csv \
-    $E/flatfiles/phase_arrival_table.csv $E/stationxml $E/waveforms/2026/2026p889813/mseed ./relocation
-# 2. BayesISOLA 0.4 baseline + pruning from the relocated start
-python -m auto_cmt.run_v04 2026p889813 $E/flatfiles/earthquake_source_table.csv ./cmt_1d \
+# 1. Relocate from the NZGMDB picks of the event (see Auto relocation)
+python -m auto_cmt.relocate_event <evid> <event_dir>/flatfiles/earthquake_source_table.csv \
+    <event_dir>/flatfiles/phase_arrival_table.csv <event_dir>/stationxml <mseed_dir> ./relocation \
+    --model-sfile <sfile>
+# 2. Baseline + pruning from the relocated start
+python -m auto_cmt.run_event <evid> <event_dir>/flatfiles/earthquake_source_table.csv ./cmt_1d \
     --relocated-event-csv relocation/relocated_event.csv
 ```
 
-The NZGMDB real-time pipeline runs both steps with `python -m nzgmdb.scripts.run_auto_cmt run-cmt-pipeline <evid> <event_dir>/cmt_1d`. It is the only CMT method; the earlier three-run pipeline (`run_event.py`: all_stations, azimuth, drop_outliers_dev) was removed.
+The NZGMDB real-time pipeline runs both steps with `python -m nzgmdb.scripts.run_auto_cmt run-cmt-pipeline <evid> <event_dir>/cmt_1d --machine <machine>`.
 
 | Setting | Value |
 | --- | --- |
 | Depth search | relocated depth ± max(2 × 95% depth interval, 10 km); 0.3–3 × catalogue depth if the relocated depth is not used |
 | Band | 0.04–0.08 Hz below M5, 0.02–0.05 Hz from M5 (catalogue magnitude) |
 | Location / time uncertainty | 6 km / 4 s |
+| Waveform QC | clipping (ClipNet 0.5), gaps, flatline and mouse detection |
 | Inversion | deviatoric, noise covariance with cross-covariance, azimuth control (2 sectors, 3 stations per sector) |
 | Pruning | VR target 0.70, at least 4 retained stations and 5 valid leave-one-out solutions |
 
@@ -118,22 +119,7 @@ Outputs in the event CMT folder:
 - `cmt_solution.csv`: the selected solution. The baseline is written first, as soon as it exists.
 - `pruning_decision.csv`, `relocation_decision.csv` and `relocation/relocated_event.csv`.
 
-## 2b-i. The NonLinLoc relocation
-
-GeoNet's automatic locations (LOCSAT, iasp91, often a fixed 12 km depth) can be tens of km off, especially offshore. A separate relocation step (PhaseNet picks + NonLinLoc with 3-D travel times from the NZCVM velocity model) writes `relocated_event.csv`, and both `run_v04.py` (above) and the single-run `run_cmt.py` can start from it:
-
-```bash
-python -m auto_cmt.run_cmt 2026p576643 earthquake_source_table.csv ./cmt_1d --relocated-event-csv relocated_event.csv
-```
-
-`auto_cmt/relocate_event.py` makes this CSV in the same environment as the CMT. It reads NZGMDB's own PhaseNet picks (`flatfiles/phase_arrival_table.csv`), StationXML and miniSEED, so PhaseNet is not run a second time and no TensorFlow is needed. Only the NonLinLoc binaries and the 3-D SFile are needed (see 2d). Like the notebook, it uses ground-level broadband stations only (HH/BH, sensor depth 0 m, one record per station) within 1.8 × `get_max_radius(magnitude)` of the epicentre (173 km at M ≤ 3.5, 390 km at M5, 988 km at M6.65); `skipped_records.csv` lists the records left out and why. `auto_cmt/relocation.py` decides what to use:
-
-| Part | Used when | Otherwise |
-| --- | --- | --- |
-| Epicentre and origin time | status `located`, at least 4 stations, 95% horizontal ellipse ≤ 60 km | catalogue |
-| Depth | epicentre used, 95% depth interval ≤ ±10 km, depth ≥ 3 km, interval does not reach above the surface | catalogue |
-
-A missing file or a `failed` status (e.g. NLLoc rejected the solution) keeps the catalogue hypocentre. `--relocation-depth-mode centre` (default) keeps the production depth search (0.3–3 × depth) around the relocated depth; `narrow` searches only the relocated 95% depth interval. `run_v04.py` always uses the `centre` mode. Each run writes `relocation_decision.csv` with what was used and why.
+The single-run `run_cmt.py` can also start from a relocation with `--relocated-event-csv`.
 
 ## 2c. Timing and profiling
 
@@ -143,25 +129,9 @@ The stages are timed by temporarily wrapping BayesISOLA functions (`auto_cmt/tim
 
 Pass `--profile` (or `profile=True`) to also write a cProfile dump to `results/profile.prof`, which you can view with `snakeviz results/profile.prof`.
 
-## 2d. Environment on Hypocentre
+## 2d. Environment
 
-One conda env, `seismicnow_reloc_cmt`, holds NZGMDB (main), cmt_solutions and BayesISOLA 0.4.0. NonLinLoc and the SFile are already on Hypocentre (`/scratch/joel_tmp/reloc/SETUP_NOTES.md`):
-
-| Item | Path |
-| --- | --- |
-| NonLinLoc `Grid2Time`, `NLLoc` | `/scratch/joel_tmp/reloc/NonLinLoc/src/bin` (default `--nll-bin`) |
-| SFile (NZCVM, EPSG:2193, 1 km, 300 km deep) | `/scratch/joel_tmp/reloc/vm/nz_gmdb_1km_300km_ep_q.sfile` (default `--model-sfile`) |
-
-```bash
-conda create -n seismicnow_reloc_cmt python=3.12 pip
-conda activate seismicnow_reloc_cmt
-grep -v "^cmt-solutions" nzgmdb/requirements.txt > reqs.txt && pip install -r reqs.txt
-pip install -e ./cmt_solutions
-pip install --no-deps -e ./nzgmdb
-# BayesISOLA 0.4.0 needs numpy < 2.5: numpy 2.5 np.linalg.eig always returns complex
-# values, which breaks BayesISOLA.MT_comps.decompose (arctan2 TypeError)
-pip install "numpy<2.5"
-```
+The CMT needs the packages in `requirements.txt` (BayesISOLA, numpy < 2.5). The relocation also needs NonLinLoc and the NZCVM SFile; see [Auto relocation](Auto%20relocation.md#environment).
 
 ## 3. Notes
 

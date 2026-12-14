@@ -4,11 +4,11 @@ This repository contains the Centroid Moment Tensor (CMT) solutions and supporti
 
 Contents
 - `cmt_solutions/` — Python package with helpers for reading and working with CMT solution data (includes `cmt_data.py`, `nodal_plane.py`, etc.).
-- `auto_cmt/` — runs BayesISOLA's automated 1-D CMT inversion for a single GeoNet event (`run_cmt.py`), for any event already in GeoNet's archive or, with `--real-time`, for one that has only just happened. Installed as the `auto_cmt` package so callers can launch it as a subprocess (`python -m auto_cmt.run_cmt ...`); see NZGMDB's `nzgmdb.management.background` for an example launcher. `relocate_event.py` relocates an event with NonLinLoc from NZGMDB's PhaseNet picks, and `run_v04.py` runs the production BayesISOLA 0.4 jackknife baseline with automatic station pruning from that start (see the Auto CMT wiki page).
+- `auto_cmt/` — runs BayesISOLA's automated 1-D CMT inversion for a single GeoNet event (`run_cmt.py`), for any event already in GeoNet's archive or, with `--real-time`, for one that has only just happened. Installed as the `auto_cmt` package so callers can launch it as a subprocess (`python -m auto_cmt.run_cmt ...`); see NZGMDB's `nzgmdb.real_time.cmt.launch` for an example launcher. `relocate_event.py` relocates an event in 3-D with NonLinLoc from existing PhaseNet picks (see the Auto relocation wiki page), and `run_event.py` runs the production BayesISOLA jackknife baseline with automatic station pruning from that start (see the Auto CMT wiki page).
 - `cmt_solutions/data/` — CSV datasets (e.g. `CMT_solutions.csv`) used by the code and reviewer app.
 - `interfaces/` — Streamlit UI for reviewing nodal planes (`cmt_reviewer.py`).
 - `scripts/` — utility scripts used to build or update datasets.
-- `wiki/` — documentation pages including the CMT review guide, the auto CMT guide, and the John Townend study notes.
+- `wiki/` — documentation pages including the CMT review guide, the auto CMT and auto relocation guides, and the John Townend study notes.
 
 Quick links (wiki)
 - CMT Review guide: `wiki/CMT Review.md`

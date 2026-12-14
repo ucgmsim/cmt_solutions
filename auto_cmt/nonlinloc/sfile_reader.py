@@ -33,7 +33,6 @@ from scipy.interpolate import RegularGridInterpolator
 FIELDS = {"vp": "Cp", "vs": "Cs", "rho": "Rho", "qp": "Qp", "qs": "Qs"}
 ORIGIN = "Origin longitude, latitude, azimuth"
 DEPTH = "Min, max depth"
-SPACING = "Finest horizontal grid spacing"
 
 
 def _key(name: str) -> str:
@@ -718,100 +717,3 @@ def _slabs(shape, itemsize, target_mb=16):
         yield (slice(i, min(i+rows, shape[0])), slice(None), slice(None))
 
 
-def bounds_around_points(xy_m, *, padding_m=0):
-    """Return padded (xmin, xmax, ymin, ymax) for finite SW4 x/y points in metres."""
-    xy = np.atleast_2d(np.asarray(xy_m, dtype=float))
-    if xy.shape[1] != 2 or not np.isfinite(xy).all() or padding_m < 0:
-        raise ValueError("Need finite (n,2) coordinates and nonnegative padding")
-    lo, hi = xy.min(axis=0)-padding_m, xy.max(axis=0)+padding_m
-    return (float(lo[0]), float(hi[0]), float(lo[1]), float(hi[1]))
-
-
-def write_layered_sfile(path, layers, *, extent_xy_m=(80000., 80000.), h_m=1000.,
-                        origin_lon_lat=(173., -43.), azimuth_deg=0.,
-                        crs="EPSG:2193", overwrite=False):
-    """Create a compact native sfile for a known horizontally layered model.
-
-    Each layer is a dict with bottom_m, vp, vs, rho and optional qp/qs. Layers
-    have nested h,2h,4h,... grids and exact flat material interfaces. Constant
-    HDF5 fill values keep this synthetic fixture compact on disk.
-    """
-    path = Path(path).expanduser().resolve()
-    if path.exists() and not overwrite:
-        raise FileExistsError(path)
-    layers = list(layers)
-    if not layers:
-        raise ValueError("Provide at least one layer")
-    previous = 0.
-    coarse = h_m*2**(len(layers)-1)
-    extent = np.asarray(extent_xy_m, dtype=float)
-    if h_m <= 0 or np.any(extent <= 0) or not np.allclose(extent/coarse, np.rint(extent/coarse)):
-        raise ValueError("Extent must be a positive multiple of coarsest spacing")
-    for layer in layers:
-        if layer["bottom_m"] <= previous:
-            raise ValueError("Layer bottoms must be increasing and positive")
-        if any(layer[k] <= 0 for k in ("vp", "vs", "rho")):
-            raise ValueError("Layer properties must be positive")
-        previous = layer["bottom_m"]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with h5py.File(path, "w") as f:
-        f.attrs[ORIGIN] = np.array([*origin_lon_lat, azimuth_deg], dtype="f8")
-        f.attrs[DEPTH] = np.array([0., layers[-1]["bottom_m"]], dtype="f8")
-        f.attrs["Attenuation"] = np.int32(1)
-        f.attrs["ngrids"] = np.int32(len(layers))
-        f.attrs[SPACING] = np.float64(h_m)
-        f.attrs["crs"] = str(crs)
-        materials, surfaces = f.create_group("Material_model"), f.create_group("Z_interfaces")
-        top = 0.
-        for i, layer in enumerate(layers):
-            h = h_m*2**i
-            shape = (*tuple(np.rint(extent/h).astype(int)+1),
-                     max(2, int(round((layer["bottom_m"]-top)/h))+1))
-            group = materials.create_group(f"grid_{i}")
-            group.attrs["Horizontal grid size"] = np.float64(h)
-            group.attrs["Number of components"] = np.int32(5)
-            for key, native in FIELDS.items():
-                value = layer.get(key, 300. if key == "qp" else 150.)
-                group.create_dataset(native, shape=shape, dtype="f4", fillvalue=float(value),
-                                     chunks=tuple(min(n, 32) for n in shape))
-            if i == 0:
-                surfaces.create_dataset("z_values_0", shape=shape[:2], dtype="f4", fillvalue=0.)
-            surfaces.create_dataset(f"z_values_{i+1}", shape=shape[:2], dtype="f4",
-                                    fillvalue=float(layer["bottom_m"]))
-            top = layer["bottom_m"]
-    return path
-
-
-def integrate_ray_path(model: SFile, xyz_m, *, phase="S", max_step_m=None) -> dict:
-    """Integrate t and t* along a supplied path; this does not find the ray.
-
-    t*=integral ds/(v Q), Q_effective=t/t*. Q is evaluated as stored: the
-    NZCVM sfile writer does not export alpha/frequency-dependent Q metadata.
-    """
-    xyz = np.asarray(xyz_m, dtype=float)
-    if xyz.ndim != 2 or xyz.shape[1] != 3 or len(xyz) < 2 or not np.isfinite(xyz).all():
-        raise ValueError("Supply at least two finite path vertices")
-    if phase.upper() not in ("P", "S"):
-        raise ValueError("phase must be P or S")
-    step = min(g.h_m for g in model.grids)/2 if max_step_m is None else float(max_step_m)
-    if step <= 0:
-        raise ValueError("max_step_m must be positive")
-    mids, lengths = [], []
-    for a, b in zip(xyz[:-1], xyz[1:]):
-        length = float(np.linalg.norm(b-a))
-        if length == 0:
-            continue
-        count = max(1, int(math.ceil(length/step)))
-        mids.append(a + ((np.arange(count)+0.5)/count)[:, None]*(b-a))
-        lengths.append(np.full(count, length/count))
-    if not mids:
-        raise ValueError("Path length must be positive")
-    vkey, qkey = ("vp", "qp") if phase.upper() == "P" else ("vs", "qs")
-    values = model.sample(np.concatenate(mids), (vkey, qkey))
-    ds = np.concatenate(lengths)
-    if np.any(values[vkey] <= 0) or np.any(values[qkey] <= 0):
-        raise ValueError("Velocity and Q must be positive along the path")
-    dt = ds/values[vkey]
-    t, tstar = float(dt.sum()), float((dt/values[qkey]).sum())
-    return {"length_m": float(ds.sum()), "time_s": t, "tstar_s": tstar,
-            "q_effective": t/tstar, "phase": phase.upper()}

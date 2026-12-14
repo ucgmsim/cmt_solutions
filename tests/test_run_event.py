@@ -1,9 +1,9 @@
-"""Tests for the BayesISOLA 0.4 CMT settings helpers."""
+"""Tests for the CMT settings helpers."""
 
 import numpy as np
 import pytest
 
-from auto_cmt.run_v04 import (
+from auto_cmt.run_event import (
     CATALOGUE_DEPTH_MULTIPLIERS,
     _station_list,
     depth_multipliers,
@@ -28,7 +28,7 @@ def test_depth_multipliers_shallow_and_catalogue():
 
 
 def test_inversion_band():
-    """Bands of the v0.4.0 notebook."""
+    """Bands chosen from the catalogue magnitude."""
     assert inversion_band(3.7) == (0.04, 0.08)
     assert inversion_band(5.0) == (0.02, 0.05)
 

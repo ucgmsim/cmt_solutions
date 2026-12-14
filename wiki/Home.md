@@ -33,6 +33,8 @@ What you can do here
 
 - Run the automated 1-D CMT inversion (BayesISOLA) for a single event. See the details: [Auto CMT](Auto%20CMT.md) and the scripts in `auto_cmt/`.
 
+- Relocate an event in 3-D with NonLinLoc from PhaseNet picks, as the CMT's starting hypocentre. See [Auto relocation](Auto%20relocation.md).
+
   Quick check / run:
   ```bash
   python auto_cmt/run_cmt.py --help
