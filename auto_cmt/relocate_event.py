@@ -21,6 +21,7 @@ from obspy import UTCDateTime, read, read_inventory
 from obspy.geodetics import gps2dist_azimuth
 
 from auto_cmt.nonlinloc import nonlinloc_relocation as nll
+from auto_cmt.nonlinloc.auto_relocation import get_max_radius
 from auto_cmt.run_cmt import load_event_row
 from qcore import cli
 
@@ -33,10 +34,14 @@ DEFAULT_SFILE = Path("/scratch/joel_tmp/reloc/vm/nz_gmdb_1km_300km_ep_q.sfile")
 DEFAULT_NLL_BIN = Path("/scratch/joel_tmp/reloc/NonLinLoc/src/bin")
 MODEL_CRS = "EPSG:2193"
 
-# Broadband before strong motion, one record per station
-CHANNEL_PRIORITY = ("HH", "BH", "HN", "BN")
-
 # Settings of the v0.4.0 relocation notebook (auto_relocation_cmt_v040.ipynb)
+# Acquisition: ground-level broadband stations, one record per station, within
+# RADIUS_SCALE_FACTOR x get_max_radius(magnitude) of the epicentre
+CHANNEL_PRIORITY = ("HH", "BH")
+GROUND_LEVEL_TOLERANCE_M = 1e-6
+RADIUS_SCALE_FACTOR = 1.8
+# get_max_radius is tabulated for M3.5-8, magnitudes outside are clipped
+RADIUS_MAGNITUDE_RANGE = (3.5, 8.0)
 MIN_PICK_SCORE = {"P": 0.30, "S": 0.20}
 SCREENING = {
     "taup_model": "iasp91",
@@ -87,6 +92,26 @@ def event_dict(event_row: pd.Series) -> dict[str, Any]:
         "event_depth_km": float(event_row["depth"]),
         "magnitude": float(event_row["mag"]),
     }
+
+
+def relocation_radius_km(magnitude: float) -> float:
+    """
+    Get the notebook's station radius for the relocation
+
+    Parameters
+    ----------
+    magnitude : float
+        Catalogue magnitude, clipped to RADIUS_MAGNITUDE_RANGE
+
+    Returns
+    -------
+    float
+        Largest epicentral distance (km) of a relocation station
+    """
+    return get_max_radius(
+        float(np.clip(magnitude, *RADIUS_MAGNITUDE_RANGE)),
+        scale_factor=RADIUS_SCALE_FACTOR,
+    )
 
 
 def find_stationxml(stationxml_dir: Path, station: str) -> Path:
@@ -183,6 +208,7 @@ def load_nzgmdb_picks(
     stationxml_dir: Path,
     mseed_dir: Path,
     min_pick_score: dict[str, float] = MIN_PICK_SCORE,
+    max_radius_km: float | None = None,
 ) -> tuple[nll.PhaseNetResult, pd.DataFrame]:
     """
     Turn NZGMDB's PhaseNet phase arrival table into relocation picks
@@ -199,6 +225,9 @@ def load_nzgmdb_picks(
         NZGMDB mseed folder of the event (record_id.mseed)
     min_pick_score : dict, optional
         Lowest PhaseNet probability kept per phase, by default MIN_PICK_SCORE
+    max_radius_km : float, optional
+        Largest epicentral distance of a station, by default the notebook's
+        magnitude based radius (``relocation_radius_km``)
 
     Returns
     -------
@@ -212,6 +241,8 @@ def load_nzgmdb_picks(
     phase_df = pd.concat([phase_df, parts], axis=1)
     phase_df["location"] = phase_df["location"].fillna("")
     phase_df = phase_df[phase_df["evid"] == event["event_id"]]
+    if max_radius_km is None:
+        max_radius_km = relocation_radius_km(event["magnitude"])
 
     skipped = []
     rows = []
@@ -226,7 +257,13 @@ def load_nzgmdb_picks(
             reason = f"no miniSEED {mseed_ffp.name}"
         else:
             row = _station_row(record, xml_ffp, mseed_ffp, event)
-            if row is not None:
+            if row is None:
+                reason = "channel missing from StationXML"
+            elif row["channel_depth_m"] > GROUND_LEVEL_TOLERANCE_M:
+                reason = f"sensor {row['channel_depth_m']:.0f} m below ground"
+            elif row["distance_km"] > max_radius_km:
+                reason = f"beyond {max_radius_km:.0f} km"
+            else:
                 rows.append(
                     {
                         **row,
@@ -239,7 +276,6 @@ def load_nzgmdb_picks(
                     }
                 )
                 continue
-            reason = "channel missing from StationXML"
         skipped.append({"record_id": record["record_id"], "reason": reason})
     if not rows:
         raise ValueError(f"No usable NZGMDB records in {phase_table_ffp}")

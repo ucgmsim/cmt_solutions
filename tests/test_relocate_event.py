@@ -8,7 +8,12 @@ import pytest
 from obspy import Trace, UTCDateTime
 from obspy.core.inventory import Channel, Inventory, Network, Site, Station
 
-from auto_cmt.relocate_event import event_dict, find_stationxml, load_nzgmdb_picks
+from auto_cmt.relocate_event import (
+    event_dict,
+    find_stationxml,
+    load_nzgmdb_picks,
+    relocation_radius_km,
+)
 
 ORIGIN = UTCDateTime("2026-11-26T05:32:27.7Z")
 EVENT_ROW = pd.Series(
@@ -23,7 +28,9 @@ EVENT_ROW = pd.Series(
 )
 
 
-def write_station(xml_dir: Path, station: str, name: str, channels: list[tuple]):
+def write_station(
+    xml_dir: Path, station: str, name: str, channels: list[tuple], depth: float = 0.0
+):
     """Write a StationXML with (location, channel) pairs at one site."""
     inv_channels = [
         Channel(
@@ -32,7 +39,7 @@ def write_station(xml_dir: Path, station: str, name: str, channels: list[tuple])
             latitude=-39.5,
             longitude=175.5,
             elevation=500.0,
-            depth=0.0,
+            depth=depth,
             sample_rate=100.0,
             start_date=UTCDateTime(2020, 1, 1),
         )
@@ -71,7 +78,7 @@ def write_mseed(mseed_dir: Path, record_id: str):
 
 @pytest.fixture
 def nzgmdb_event(tmp_path: Path):
-    """NZGMDB style phase table, StationXML and miniSEED for two stations."""
+    """NZGMDB style phase table, StationXML and miniSEED for three stations."""
     xml_dir = tmp_path / "stationxml"
     mseed_dir = tmp_path / "mseed"
     xml_dir.mkdir()
@@ -79,11 +86,14 @@ def nzgmdb_event(tmp_path: Path):
     # AAA has a strong motion and a broadband record, BBB uses the STA.xml naming
     write_station(xml_dir, "AAA", "NZ.AAA.xml", [("10", "HHZ"), ("20", "HNZ")])
     write_station(xml_dir, "BBB", "BBB.xml", [("10", "HHZ")])
+    # CCC is a borehole sensor, not used for the relocation
+    write_station(xml_dir, "CCC", "NZ.CCC.xml", [("10", "HHZ")], depth=50.0)
     rows = []
     for record_id, p_prob, s_prob in [
         ("2026p889813_AAA_HN_20", 0.9, 0.9),
         ("2026p889813_AAA_HH_10", 0.95, 0.1),
         ("2026p889813_BBB_HH_10", 0.8, 0.5),
+        ("2026p889813_CCC_HH_10", 0.9, 0.9),
     ]:
         write_mseed(mseed_dir, record_id)
         rows.append(
@@ -110,7 +120,7 @@ def test_find_stationxml(nzgmdb_event: tuple):
 
 
 def test_load_nzgmdb_picks(nzgmdb_event: tuple):
-    """One record per station (broadband first) and picks below the score cut dropped."""
+    """Ground-level broadband records only, and picks below the score cut dropped."""
     phase_ffp, xml_dir, mseed_dir = nzgmdb_event
     phase_result, skipped_df = load_nzgmdb_picks(
         event_dict(EVENT_ROW), phase_ffp, xml_dir, mseed_dir
@@ -120,7 +130,10 @@ def test_load_nzgmdb_picks(nzgmdb_event: tuple):
     assert sorted(stations.index) == ["NZ.AAA.10", "NZ.BBB.10"]
     assert stations.loc["NZ.AAA.10", "channel_prefix"] == "HH"
     assert stations.loc["NZ.AAA.10", "station_elevation_m"] == 500.0
-    assert skipped_df["record_id"].tolist() == ["2026p889813_AAA_HN_20"]
+    assert dict(zip(skipped_df["record_id"], skipped_df["reason"])) == {
+        "2026p889813_AAA_HN_20": "channel HN not used",
+        "2026p889813_CCC_HH_10": "sensor 50 m below ground",
+    }
 
     picks = phase_result.picks
     # AAA's S score (0.1) is below the 0.2 cut
@@ -130,3 +143,17 @@ def test_load_nzgmdb_picks(nzgmdb_event: tuple):
         ("NZ.BBB.10", "S"),
     ]
     assert picks["time_from_reference_s"].iloc[0] == pytest.approx(30.0)
+
+
+def test_relocation_radius(nzgmdb_event: tuple):
+    """The notebook's magnitude based radius, and stations beyond it are skipped."""
+    assert relocation_radius_km(6.65) == pytest.approx(988, abs=1)
+    assert relocation_radius_km(5.0) == pytest.approx(390, abs=1)
+    # Below the tabulated range the M3.5 radius is used
+    assert relocation_radius_km(2.8) == relocation_radius_km(3.5)
+
+    phase_ffp, xml_dir, mseed_dir = nzgmdb_event
+    with pytest.raises(ValueError, match="No usable NZGMDB records"):
+        load_nzgmdb_picks(
+            event_dict(EVENT_ROW), phase_ffp, xml_dir, mseed_dir, max_radius_km=10.0
+        )
