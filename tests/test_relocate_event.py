@@ -157,3 +157,19 @@ def test_relocation_radius(nzgmdb_event: tuple):
         load_nzgmdb_picks(
             event_dict(EVENT_ROW), phase_ffp, xml_dir, mseed_dir, max_radius_km=10.0
         )
+
+
+def test_unscored_pick_dropped(nzgmdb_event: tuple):
+    """A pick with a time but no PhaseNet score is not used."""
+    phase_ffp, xml_dir, mseed_dir = nzgmdb_event
+    phase_df = pd.read_csv(phase_ffp)
+    phase_df.loc[phase_df["record_id"] == "2026p889813_BBB_HH_10", "s_wave_prob"] = (
+        np.nan
+    )
+    phase_df.to_csv(phase_ffp, index=False)
+
+    phase_result, _ = load_nzgmdb_picks(
+        event_dict(EVENT_ROW), phase_ffp, xml_dir, mseed_dir
+    )
+    picks = phase_result.picks
+    assert ("NZ.BBB.10", "S") not in set(zip(picks.station_id, picks.phase))

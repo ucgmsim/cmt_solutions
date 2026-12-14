@@ -298,7 +298,7 @@ def load_nzgmdb_picks(
             ("P", record.p_wave_datetime, record.p_wave_prob, record.p_wave_ix),
             ("S", record.s_wave_datetime, record.s_wave_prob, record.s_wave_ix),
         ):
-            if pd.isna(time) or float(score) < min_pick_score[phase]:
+            if pd.isna(time) or pd.isna(score) or float(score) < min_pick_score[phase]:
                 continue
             stamp = UTCDateTime(str(time))
             picks.append(
