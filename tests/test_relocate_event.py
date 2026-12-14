@@ -112,6 +112,7 @@ def test_find_stationxml(nzgmdb_event: tuple):
     _, xml_dir, _ = nzgmdb_event
     assert find_stationxml(xml_dir, "AAA").name == "NZ.AAA.xml"
     assert find_stationxml(xml_dir, "BBB").name == "BBB.xml"
+    assert find_stationxml(xml_dir, "ZZZ") is None
 
 
 def test_load_nzgmdb_picks(nzgmdb_event: tuple):

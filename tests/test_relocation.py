@@ -47,6 +47,7 @@ def test_good_relocation_used(tmp_path: Path):
     assert bool(decision["used_location"].iloc[0]) and bool(
         decision["used_depth"].iloc[0]
     )
+    assert decision["depth95_km"].iloc[0] == pytest.approx(4.447205)
     # catalogue row itself is untouched
     assert CATALOGUE["depth"] == pytest.approx(36.183475)
 

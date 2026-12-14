@@ -1,10 +1,9 @@
 """
 Use a NonLinLoc relocation (relocated_event.csv) as the CMT starting hypocentre.
 
-The relocation itself runs in its own environment (PhaseNet + NonLinLoc, see
-nnl_reloc_auto_cmt/examples/relocate_single_event.py) and writes one CSV row in
-the auto_cmt event format plus quality columns. This module decides which parts
-of that row are trustworthy enough to replace the catalogue values.
+``auto_cmt.relocate_event`` writes one CSV row in the auto_cmt event format plus
+quality columns. This module decides which parts of that row are trustworthy
+enough to replace the catalogue values.
 """
 
 from pathlib import Path
@@ -34,6 +33,7 @@ def _decision_row(
     used_depth: bool,
     reason: str,
     depth_mode: str,
+    depth95_km: float | None = None,
 ) -> pd.DataFrame:
     """
     Build the one-row record of what was taken from the relocation
@@ -52,6 +52,8 @@ def _decision_row(
         Why parts were (not) used
     depth_mode : str
         Depth search mode
+    depth95_km : float, optional
+        Relocated 95% depth half-width when the relocated depth is used
 
     Returns
     -------
@@ -74,6 +76,7 @@ def _decision_row(
                 "cmt_lat": float(final_row["lat"]),
                 "cmt_lon": float(final_row["lon"]),
                 "cmt_depth": float(final_row["depth"]),
+                "depth95_km": depth95_km,
             }
         ]
     )
@@ -106,29 +109,25 @@ def apply_relocation(
     overrides : dict
         run_auto_cmt keyword overrides (depth multipliers in "narrow" mode)
     decision_df : pd.DataFrame
-        One-row record of what was used and why
-
+        One-row record of what was used and why, with depth95_km set when
+        the relocated depth is used
     """
     if depth_mode not in DEPTH_MODES:
         raise ValueError(f"depth_mode must be one of {DEPTH_MODES}, got {depth_mode!r}")
     final_row = event_row.copy()
 
+    # A missing or failed relocation keeps the catalogue hypocentre
+    reloc = None
     if not relocated_event_csv.is_file():
         reason = f"no relocation file ({relocated_event_csv})"
-        return (
-            final_row,
-            {},
-            _decision_row(event_row, final_row, False, False, reason, depth_mode),
-        )
-
-    reloc = pd.read_csv(relocated_event_csv, dtype={"evid": str}).iloc[0]
-    if str(reloc["evid"]) != str(event_row["evid"]):
-        raise ValueError(
-            f"Relocation evid {reloc['evid']!r} does not match event {event_row['evid']!r}"
-        )
-    status = str(reloc.get("status", "located"))
-    if status != "located":
-        reason = f"relocation {status}: {reloc.get('message', '')}"
+    else:
+        reloc = pd.read_csv(relocated_event_csv, dtype={"evid": str}).iloc[0]
+        if str(reloc["evid"]) != str(event_row["evid"]):
+            raise ValueError(
+                f"Relocation evid {reloc['evid']!r} does not match event {event_row['evid']!r}"
+            )
+        reason = f"relocation {reloc['status']}: {reloc.get('message', '')}"
+    if reloc is None or reloc["status"] != "located":
         return (
             final_row,
             {},
@@ -170,6 +169,12 @@ def apply_relocation(
         reasons.append(f"depth kept: relocated {depth:.1f} +/- {depth95:.1f} km")
 
     decision_df = _decision_row(
-        event_row, final_row, used_location, used_depth, "; ".join(reasons), depth_mode
+        event_row,
+        final_row,
+        used_location,
+        used_depth,
+        "; ".join(reasons),
+        depth_mode,
+        depth95 if used_depth else None,
     )
     return final_row, overrides, decision_df

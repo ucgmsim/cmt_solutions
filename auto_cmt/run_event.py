@@ -17,7 +17,6 @@ import numpy as np
 import pandas as pd
 import typer
 from BayesISOLA.cmt_prune import auto_prune
-from BayesISOLA.workflows import run_auto_cmt
 from obspy.clients.fdsn import Client as FDSNClient
 
 from auto_cmt.relocation import RELOCATION_DECISION_FILENAME, apply_relocation
@@ -27,10 +26,11 @@ from auto_cmt.run_cmt import (
     DEFAULT_THREADS,
     NRT_BASE_URL,
     build_nz_velocity_grid,
+    inversion_band,
     load_event_row,
+    timed_run_auto_cmt,
     write_cmt_solution_csv,
 )
-from auto_cmt.timing import TIMINGS_FILENAME, StageTimer
 from qcore import cli
 
 app = typer.Typer(pretty_exceptions_enable=False)
@@ -52,7 +52,6 @@ MIN_RETAINED_STATIONS = 4
 MIN_VALID_LOO = 5
 
 # Inversion band (Hz) from the catalogue magnitude, not the recovered Mw
-SMALL_EVENT_BAND = (0.04, 0.08)
 LARGE_EVENT_BAND = (0.02, 0.05)
 LARGE_EVENT_MIN_MAG = 5.0
 
@@ -138,24 +137,9 @@ CMT_SETTINGS = {
 }
 
 
-def inversion_band(magnitude: float) -> tuple[float, float]:
-    """
-    Get the inversion band for a catalogue magnitude
-
-    Parameters
-    ----------
-    magnitude : float
-        Catalogue magnitude of the event
-
-    Returns
-    -------
-    band : tuple[float, float]
-        (freqmin, freqmax) in Hz
-    """
-    return LARGE_EVENT_BAND if magnitude >= LARGE_EVENT_MIN_MAG else SMALL_EVENT_BAND
-
-
-def depth_multipliers(depth_km: float, depth95_km: float | None) -> tuple[float, float]:
+def depth_multipliers(
+    depth_km: float, cmt_depth_km: float, depth95_km: float | None
+) -> tuple[float, float]:
     """
     Get the centroid depth search multipliers around the starting depth
 
@@ -163,6 +147,8 @@ def depth_multipliers(depth_km: float, depth95_km: float | None) -> tuple[float,
     ----------
     depth_km : float
         Starting (relocated or catalogue) depth in km
+    cmt_depth_km : float
+        Starting depth passed to the CMT (depth_km, at least min_depth_km)
     depth95_km : float or None
         Relocated 95% depth half-width in km; None when the relocated depth
         is not used, which keeps the production 0.3-3 x depth search
@@ -177,38 +163,10 @@ def depth_multipliers(depth_km: float, depth95_km: float | None) -> tuple[float,
     if depth95_km is None:
         return CATALOGUE_DEPTH_MULTIPLIERS
     depth_search = max(DEPTH95_FACTOR * depth95_km, MIN_DEPTH_SEARCH_KM)
-    cmt_depth = max(depth_km, CMT_SETTINGS["min_depth_km"])
     return (
-        max(0.0, 1.0 - depth_search / cmt_depth),
-        max((depth_km + depth_search) / cmt_depth, 1.0 + 1.0 / cmt_depth),
+        max(0.0, 1.0 - depth_search / cmt_depth_km),
+        max((depth_km + depth_search) / cmt_depth_km, 1.0 + 1.0 / cmt_depth_km),
     )
-
-
-def write_solution_from_dir(
-    run_dir: Path, event_row: pd.Series, output_dir: Path
-) -> Path:
-    """
-    Write cmt_solution.csv from a finished run folder's results tables
-
-    Parameters
-    ----------
-    run_dir : Path
-        BayesISOLA run folder (baseline or a pruning trial)
-    event_row : pd.Series
-        Event row used for the run
-    output_dir : Path
-        Folder to write cmt_solution.csv into
-
-    Returns
-    -------
-    cmt_solution_ffp : Path
-        The written cmt_solution.csv
-    """
-    results = {
-        "centroid": pd.read_csv(run_dir / "results" / "centroid_location.csv"),
-        "summary": pd.read_csv(run_dir / "results" / "solution_summary.csv"),
-    }
-    return write_cmt_solution_csv({"results": results}, event_row, output_dir)
 
 
 def _read_first_row(ffp: Path) -> dict[str, Any]:
@@ -274,12 +232,10 @@ def build_selection_df(
         selected and the pruning outcome
     """
     baseline_dir = output_dir / BASELINE_DIRNAME
-    runs = [(BASELINE_RUN, ".", {})] + [
-        (str(trial["trial_directory"]), str(trial["trial_directory"]), trial)
-        for trial in trials.to_dict("records")
-    ]
     rows = []
-    for run_name, relative_dir, trial in runs:
+    for trial in [{}, *trials.to_dict("records")]:
+        relative_dir = str(trial.get("trial_directory", "."))
+        run_name = BASELINE_RUN if relative_dir == "." else relative_dir
         run_dir = baseline_dir / relative_dir
         summary = _read_first_row(run_dir / "results" / "solution_summary.csv")
         centroid = _read_first_row(run_dir / "results" / "centroid_location.csv")
@@ -357,17 +313,21 @@ def run_event(
         event_row, _, decision_df = apply_relocation(event_row, relocated_event_csv)
         decision_df.to_csv(output_dir / RELOCATION_DECISION_FILENAME, index=False)
         print(f"\nRelocation: {decision_df['reason'].iloc[0]}")
-        if bool(decision_df["used_depth"].iloc[0]):
-            depth95_km = float(pd.read_csv(relocated_event_csv)["depth95_km"].iloc[0])
-    min_mult, max_mult = depth_multipliers(float(event_row["depth"]), depth95_km)
-    freqmin, freqmax = inversion_band(float(event_row["mag"]))
+        if pd.notna(decision_df["depth95_km"].iloc[0]):
+            depth95_km = float(decision_df["depth95_km"].iloc[0])
+    depth_km = float(event_row["depth"])
+    cmt_depth_km = max(depth_km, CMT_SETTINGS["min_depth_km"])
+    min_mult, max_mult = depth_multipliers(depth_km, cmt_depth_km, depth95_km)
+    freqmin, freqmax = inversion_band(
+        float(event_row["mag"]), LARGE_EVENT_MIN_MAG, LARGE_EVENT_BAND
+    )
 
     args = (
         str(event_row["evid"]),
         str(event_row["datetime"]),
         float(event_row["lon"]),
         float(event_row["lat"]),
-        max(float(event_row["depth"]), CMT_SETTINGS["min_depth_km"]),
+        cmt_depth_km,
         float(event_row["mag"]),
     )
     options = {
@@ -400,27 +360,25 @@ def run_event(
         write_cmt_solution_csv(run, event_row, output_dir)
         print(f"\nWrote baseline CMT solution to {output_dir / CMT_SOLUTION_FILENAME}")
 
-    timer = StageTimer()
+    # The callback is for the baseline only, auto_prune reuses options for trials
     start = time.perf_counter()
-    try:
-        with timer:
-            run_auto_cmt(*args, solution_callback=publish_solution, **options)
-    finally:
-        (baseline_dir / "results").mkdir(parents=True, exist_ok=True)
-        timer.to_dataframe().to_csv(
-            baseline_dir / "results" / TIMINGS_FILENAME, index=False
-        )
-    baseline_s = time.perf_counter() - start
+    timed_run_auto_cmt(args, {**options, "solution_callback": publish_solution})
+    baseline_end = time.perf_counter()
 
     # auto_prune needs the unchanged baseline options and its exported tables
     decision, trials, _ = auto_prune(args, options, vr_target=vr_target)
-    prune_s = time.perf_counter() - start - baseline_s
+    baseline_s, prune_s = baseline_end - start, time.perf_counter() - baseline_end
     if decision["status"] != "pruning_complete":
         raise RuntimeError(f"Pruning did not complete: {decision}")
     pd.DataFrame([decision]).to_csv(output_dir / PRUNING_DECISION_FILENAME, index=False)
 
-    selected_dir = baseline_dir / decision["selected_directory"]
-    write_solution_from_dir(selected_dir, event_row, output_dir)
+    # cmt_solution.csv from the selected run's results tables
+    results_dir = baseline_dir / decision["selected_directory"] / "results"
+    results = {
+        "centroid": pd.read_csv(results_dir / "centroid_location.csv"),
+        "summary": pd.read_csv(results_dir / "solution_summary.csv"),
+    }
+    write_cmt_solution_csv({"results": results}, event_row, output_dir)
     selection_df = build_selection_df(output_dir, decision, trials)
     selection_df["baseline_s"] = round(baseline_s, 1)
     selection_df["prune_s"] = round(prune_s, 1)

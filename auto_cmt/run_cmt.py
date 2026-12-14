@@ -61,7 +61,11 @@ SMALL_EVENT_BAND = (0.04, 0.08)
 SMALL_EVENT_MAX_MAG = 4.5
 
 
-def inversion_band(magnitude: float) -> tuple[float, float]:
+def inversion_band(
+    magnitude: float,
+    large_min_mag: float = SMALL_EVENT_MAX_MAG,
+    large_band: tuple[float, float] = PRODUCTION_BAND,
+) -> tuple[float, float]:
     """
     Get the inversion frequency band for an event magnitude.
 
@@ -69,14 +73,53 @@ def inversion_band(magnitude: float) -> tuple[float, float]:
     ----------
     magnitude : float
         Catalogue magnitude of the event.
+    large_min_mag : float, optional
+        Smallest magnitude that uses large_band, by default SMALL_EVENT_MAX_MAG.
+    large_band : tuple[float, float], optional
+        Band from large_min_mag up, by default PRODUCTION_BAND.
 
     Returns
     -------
     tuple[float, float]
-        (freqmin, freqmax) in Hz, SMALL_EVENT_BAND below SMALL_EVENT_MAX_MAG,
-        PRODUCTION_BAND otherwise.
+        (freqmin, freqmax) in Hz, SMALL_EVENT_BAND below large_min_mag,
+        large_band otherwise.
     """
-    return SMALL_EVENT_BAND if magnitude < SMALL_EVENT_MAX_MAG else PRODUCTION_BAND
+    return SMALL_EVENT_BAND if magnitude < large_min_mag else large_band
+
+
+def timed_run_auto_cmt(args: tuple, options: dict, profile: bool = False) -> dict:
+    """
+    Run run_auto_cmt and write results/timings.csv, even when it fails.
+
+    Parameters
+    ----------
+    args : tuple
+        run_auto_cmt positional arguments (evid, datetime, lon, lat, depth, mag).
+    options : dict
+        run_auto_cmt keyword arguments, including output_dir.
+    profile : bool, optional
+        Also write a cProfile dump to results/profile.prof, by default False.
+
+    Returns
+    -------
+    dict
+        The run_auto_cmt return value, with the stage timings under "timings".
+    """
+    timer = StageTimer()
+    profiler = cProfile.Profile() if profile else nullcontext()
+    try:
+        with timer, profiler:
+            run = run_auto_cmt(*args, **options)
+    finally:
+        results_dir = Path(options["output_dir"]) / "results"
+        results_dir.mkdir(parents=True, exist_ok=True)
+        timings_df = timer.to_dataframe()
+        timings_df.to_csv(results_dir / TIMINGS_FILENAME, index=False)
+        if profile:
+            profiler.dump_stats(results_dir / PROFILE_FILENAME)
+        print(f"\nCMT stage timings:\n{timings_df.to_string(index=False)}")
+    run["timings"] = timings_df
+    return run
 
 
 def use_relocation(
@@ -389,29 +432,15 @@ def run_cmt_inversion(
     options.update(extra_kwargs)
     options.update(overrides or {})
 
-    timer = StageTimer()
-    profiler = cProfile.Profile() if profile else nullcontext()
-    try:
-        with timer, profiler:
-            run = run_auto_cmt(
-                str(event_row["evid"]),
-                event_row["datetime"],
-                float(event_row["lon"]),
-                float(event_row["lat"]),
-                float(event_row["depth"]),
-                mag_event,
-                **options,
-            )
-    finally:
-        # Keep timings for failed runs too
-        results_dir = output_dir / "results"
-        results_dir.mkdir(parents=True, exist_ok=True)
-        timings_df = timer.to_dataframe()
-        timings_df.to_csv(results_dir / TIMINGS_FILENAME, index=False)
-        if profile:
-            profiler.dump_stats(results_dir / PROFILE_FILENAME)
-        print(f"\nCMT stage timings:\n{timings_df.to_string(index=False)}")
-    run["timings"] = timings_df
+    args = (
+        str(event_row["evid"]),
+        event_row["datetime"],
+        float(event_row["lon"]),
+        float(event_row["lat"]),
+        float(event_row["depth"]),
+        mag_event,
+    )
+    run = timed_run_auto_cmt(args, options, profile)
 
     if "cmt_solution_path" not in early_outputs:
         cmt_solution_path = write_cmt_solution_csv(run, event_row, output_dir)

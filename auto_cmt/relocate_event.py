@@ -19,7 +19,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import typer
-from obspy import UTCDateTime, read, read_inventory
+from obspy import Inventory, UTCDateTime, read, read_inventory
 from obspy.geodetics import gps2dist_azimuth
 
 from auto_cmt.nonlinloc import nonlinloc_relocation as nll
@@ -37,6 +37,14 @@ MODEL_CRS = "EPSG:2193"
 CHANNEL_PRIORITY = ("HH", "BH")
 GROUND_LEVEL_TOLERANCE_M = 1e-6
 MIN_PICK_SCORE = {"P": 0.30, "S": 0.20}
+PICK_FIELDS = (
+    "p_wave_datetime",
+    "p_wave_prob",
+    "p_wave_ix",
+    "s_wave_datetime",
+    "s_wave_prob",
+    "s_wave_ix",
+)
 SCREENING = {
     "taup_model": "iasp91",
     "max_residual_s": {"P": 5.0, "S": 8.0},
@@ -88,7 +96,7 @@ def event_dict(event_row: pd.Series) -> dict[str, Any]:
     }
 
 
-def find_stationxml(stationxml_dir: Path, station: str) -> Path:
+def find_stationxml(stationxml_dir: Path, station: str) -> Path | None:
     """
     Find the StationXML of a station, named NET.STA.xml (NZGMDB main) or STA.xml
 
@@ -101,15 +109,20 @@ def find_stationxml(stationxml_dir: Path, station: str) -> Path:
 
     Returns
     -------
-    xml_ffp : Path
-        StationXML file, STA.xml (may not exist) when no file is found
+    xml_ffp : Path or None
+        StationXML file, None when there is none
     """
     matches = sorted(stationxml_dir.glob(f"*.{station}.xml"))
-    return matches[0] if matches else stationxml_dir / f"{station}.xml"
+    sta_ffp = stationxml_dir / f"{station}.xml"
+    return matches[0] if matches else (sta_ffp if sta_ffp.is_file() else None)
 
 
 def _station_row(
-    record: pd.Series, xml_ffp: Path, mseed_ffp: Path, event: dict[str, Any]
+    record: pd.Series,
+    inventory: Inventory,
+    mseed_ffp: Path,
+    event: dict[str, Any],
+    origin: UTCDateTime,
 ) -> dict[str, Any] | None:
     """
     Build the relocation station row of one NZGMDB record
@@ -118,12 +131,14 @@ def _station_row(
     ----------
     record : pd.Series
         Phase arrival table row with the parsed record_id parts
-    xml_ffp : Path
-        StationXML of the station
+    inventory : Inventory
+        StationXML inventory of the station
     mseed_ffp : Path
         miniSEED of the record, for the record time window
     event : dict
         Event dictionary
+    origin : UTCDateTime
+        Event origin time
 
     Returns
     -------
@@ -131,8 +146,7 @@ def _station_row(
         Station row in the PhaseNetResult.stations layout, None when the
         StationXML has no matching channel
     """
-    origin = UTCDateTime(event["origin_time"])
-    inventory = read_inventory(str(xml_ffp)).select(
+    inventory = inventory.select(
         station=record["station"],
         location=record["location"],
         channel=f"{record['prefix']}?",
@@ -153,14 +167,15 @@ def _station_row(
         event["event_lat"], event["event_lon"], channel.latitude, channel.longitude
     )
     location = record["location"]
+    location_label = location or "--"
     return {
         "station_id": nll._identifier(
-            f"{network.code}.{record['station']}.{location or '--'}"
+            f"{network.code}.{record['station']}.{location_label}"
         ),
         "network": network.code,
         "station": record["station"],
         "location": location,
-        "location_label": location or "--",
+        "location_label": location_label,
         "channel_prefix": record["prefix"],
         "channel_priority_rank": CHANNEL_PRIORITY.index(record["prefix"]),
         "record_id": record["record_id"],
@@ -181,7 +196,6 @@ def load_nzgmdb_picks(
     phase_table_ffp: Path,
     stationxml_dir: Path,
     mseed_dir: Path,
-    min_pick_score: dict[str, float] = MIN_PICK_SCORE,
 ) -> tuple[nll.PhaseNetResult, pd.DataFrame]:
     """
     Turn NZGMDB's PhaseNet phase arrival table into relocation picks
@@ -196,8 +210,6 @@ def load_nzgmdb_picks(
         NZGMDB stationxml folder (one NET.STA.xml or STA.xml per station)
     mseed_dir : Path
         NZGMDB mseed folder of the event (record_id.mseed)
-    min_pick_score : dict, optional
-        Lowest PhaseNet probability kept per phase, by default MIN_PICK_SCORE
 
     Returns
     -------
@@ -207,40 +219,33 @@ def load_nzgmdb_picks(
         Records not used and why
     """
     phase_df = pd.read_csv(phase_table_ffp)
+    phase_df = phase_df[phase_df["record_id"].str.startswith(f"{event['event_id']}_")]
     parts = phase_df["record_id"].str.extract(RECORD_ID_PATTERN)
     phase_df = pd.concat([phase_df, parts], axis=1)
     phase_df["location"] = phase_df["location"].fillna("")
-    phase_df = phase_df[phase_df["evid"] == event["event_id"]]
 
+    origin = UTCDateTime(event["origin_time"])
+    inventories: dict[Path, Inventory] = {}
     skipped = []
     rows = []
     for _, record in phase_df.iterrows():
-        xml_ffp = find_stationxml(stationxml_dir, record["station"])
         mseed_ffp = mseed_dir / f"{record['record_id']}.mseed"
         if record["prefix"] not in CHANNEL_PRIORITY:
             reason = f"channel {record['prefix']} not used"
-        elif not xml_ffp.is_file():
-            reason = f"no StationXML {xml_ffp.name}"
+        elif (xml_ffp := find_stationxml(stationxml_dir, record["station"])) is None:
+            reason = f"no StationXML for {record['station']}"
         elif not mseed_ffp.is_file():
             reason = f"no miniSEED {mseed_ffp.name}"
         else:
-            row = _station_row(record, xml_ffp, mseed_ffp, event)
+            if xml_ffp not in inventories:
+                inventories[xml_ffp] = read_inventory(str(xml_ffp))
+            row = _station_row(record, inventories[xml_ffp], mseed_ffp, event, origin)
             if row is None:
                 reason = "channel missing from StationXML"
             elif row["channel_depth_m"] > GROUND_LEVEL_TOLERANCE_M:
                 reason = f"sensor {row['channel_depth_m']:.0f} m below ground"
             else:
-                rows.append(
-                    {
-                        **row,
-                        "p_wave_datetime": record["p_wave_datetime"],
-                        "p_wave_prob": record["p_wave_prob"],
-                        "p_wave_ix": record["p_wave_ix"],
-                        "s_wave_datetime": record["s_wave_datetime"],
-                        "s_wave_prob": record["s_wave_prob"],
-                        "s_wave_ix": record["s_wave_ix"],
-                    }
-                )
+                rows.append({**row, **record[list(PICK_FIELDS)]})
                 continue
         skipped.append({"record_id": record["record_id"], "reason": reason})
     if not rows:
@@ -257,14 +262,13 @@ def load_nzgmdb_picks(
     ]
     records_df = records_df[~duplicate].reset_index(drop=True)
 
-    origin = UTCDateTime(event["origin_time"])
     picks = []
     for record in records_df.itertuples():
         for phase, time, score, index in (
             ("P", record.p_wave_datetime, record.p_wave_prob, record.p_wave_ix),
             ("S", record.s_wave_datetime, record.s_wave_prob, record.s_wave_ix),
         ):
-            if pd.isna(time) or pd.isna(score) or float(score) < min_pick_score[phase]:
+            if pd.isna(time) or pd.isna(score) or float(score) < MIN_PICK_SCORE[phase]:
                 continue
             stamp = UTCDateTime(str(time))
             picks.append(
@@ -278,9 +282,7 @@ def load_nzgmdb_picks(
                 }
             )
     picks_df = pd.DataFrame(picks, columns=nll._PICK_COLUMNS)
-    stations_df = records_df.drop(
-        columns=[col for col in records_df if col.startswith(("p_wave", "s_wave"))]
-    )
+    stations_df = records_df.drop(columns=list(PICK_FIELDS))
     input_log = stations_df[["station_id", "record_id"]].assign(status="ready")
     phase_result = nll.PhaseNetResult(picks_df, stations_df, mseed_dir, input_log)
     return phase_result, pd.DataFrame(skipped, columns=["record_id", "reason"])
