@@ -126,7 +126,7 @@ GeoNet's automatic locations (LOCSAT, iasp91, often a fixed 12 km depth) can be 
 python -m auto_cmt.run_cmt 2026p576643 earthquake_source_table.csv ./cmt_1d --relocated-event-csv relocated_event.csv
 ```
 
-`auto_cmt/relocate_event.py` makes this CSV in the same environment as the CMT. It reads NZGMDB's own PhaseNet picks (`flatfiles/phase_arrival_table.csv`), StationXML and miniSEED, so PhaseNet is not run a second time and no TensorFlow is needed. Only the NonLinLoc binaries and the 3-D SFile are needed (see 2d). `auto_cmt/relocation.py` decides what to use:
+`auto_cmt/relocate_event.py` makes this CSV in the same environment as the CMT. It reads NZGMDB's own PhaseNet picks (`flatfiles/phase_arrival_table.csv`), StationXML and miniSEED, so PhaseNet is not run a second time and no TensorFlow is needed. Only the NonLinLoc binaries and the 3-D SFile are needed (see 2d). Like the notebook, it uses ground-level broadband stations only (HH/BH, sensor depth 0 m, one record per station) within 1.8 × `get_max_radius(magnitude)` of the epicentre (173 km at M ≤ 3.5, 390 km at M5, 988 km at M6.65); `skipped_records.csv` lists the records left out and why. `auto_cmt/relocation.py` decides what to use:
 
 | Part | Used when | Otherwise |
 | --- | --- | --- |
