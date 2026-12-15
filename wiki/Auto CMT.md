@@ -7,7 +7,7 @@
 
 ## 1. Prerequisites
 
-- Python 3.10+ and the packages in `requirements.txt`, including `BayesISOLA==0.3.0` (0.3.0 is the release with the speed-ups below; older versions still run `run_cmt.py`, but `run_event.py` needs 0.3.0).
+- Python 3.10+ and the packages in `requirements.txt`, including BayesISOLA and numpy < 2.5 (see [#29](https://github.com/ucgmsim/cmt_solutions/issues/29)).
 - An event CSV with a single row for the event, using the same columns as GeoNet's `earthquake_source_table.csv` (`evid`, `datetime`, `lat`, `lon`, `depth`, `mag`, and optionally `mag_type`).
 - A 3-D NZ velocity model CSV, used to build the station/path-specific 1-D Axitra models. `auto_cmt/nz3dvm_2p3.csv` is bundled with the repository and used by default — pass `--nz-3dvm-path` to use a different copy.
 
@@ -87,34 +87,39 @@ Each call writes the full BayesISOLA output plus `cmt_solution.csv` into its out
 - `cmt_solution.csv` — a flat one-row summary matching the GeoNet regional CMT catalogue column layout (`PublicID`, `Date`, `Latitude`, `Longitude`, `strike1/dip1/rake1`, `strike2/dip2/rake2`, `ML`, `Mw`, `Mo`, `CD`).
 
 
-## 2b. All three production runs for one event (`run_event.py`)
+## 2b. Production: relocated jackknife baseline and automatic pruning (`run_event.py`)
 
-The NZGMDB pipeline makes three runs per event: `all_stations`, `azimuth` (azimuthal thinning) and `drop_outliers_dev` (deviatoric, without stations that are VR outliers in both earlier runs). `run_event.py` runs them with the same outlier rule (robust z-score < -5 and VR < -1 in both runs, at least 5 stations kept):
+`auto_cmt/run_event.py` is the production CMT. One baseline runs with conventional and collective jackknife and reserve-station GFs, then `BayesISOLA.cmt_prune.auto_prune` tries at most two station-pruned trials and keeps the first one that is accepted (pruning is skipped above VR 0.70). It starts from the relocated hypocentre (see [Auto relocation](Auto%20relocation.md)).
 
 ```bash
-python -m auto_cmt.run_event 2026p576643 earthquake_source_table.csv ./2026p576643/cmt_1d --real-time
+# 1. Relocate from the NZGMDB picks of the event (see Auto relocation)
+python -m auto_cmt.relocate_event <evid> <event_dir>/flatfiles/earthquake_source_table.csv \
+    <event_dir>/flatfiles/phase_arrival_table.csv <event_dir>/stationxml <mseed_dir> ./relocation \
+    --model-sfile <sfile>
+# 2. Baseline + pruning from the relocated start
+python -m auto_cmt.run_event <evid> <event_dir>/flatfiles/earthquake_source_table.csv ./cmt_1d \
+    --relocated-event-csv relocation/relocated_event.csv
 ```
 
-It runs them **one after another, not in parallel**. `drop_outliers_dev` needs the first two runs anyway, and each run is fast enough to use the whole machine (`--threads`, default 16). Running two at once on the same cores only made both slower.
+The NZGMDB real-time pipeline runs both steps with `python -m nzgmdb.scripts.run_auto_cmt run-cmt-pipeline <evid> <event_dir>/cmt_1d --machine <machine>`.
 
-- **Shared work (`--share-work`, default on).** Waveforms are downloaded once by `all_stations` and reused by the later runs. All runs share one Green's function store (`gf_store/`), so a receiver with identical inputs (crust model, Axitra parameters, depth, offset) is computed only once. This does not change any result.
-- **Figures in the background (`--background-figures`, default on).** Each run is its own process. As soon as it writes `cmt_solution.csv` the next run starts, while its figures and HTML report are drawn in the background. The event finishes when all figures are done.
-- **`--shared-xl` (off by default).** The azimuth subset usually has a closer farthest station, which gives Axitra a different `xl` and stops it reusing the all_stations Green's functions. This flag gives the subset runs the all_stations `xl`, so they reuse everything (about 1 min faster). It moved the azimuth solution by 0.11° (Kagan angle) on the test event.
+| Setting | Value |
+| --- | --- |
+| Depth search | relocated depth ± max(2 × 95% depth interval, 10 km); 0.3–3 × catalogue depth if the relocated depth is not used |
+| Band | 0.04–0.08 Hz below M5, 0.02–0.05 Hz from M5 (catalogue magnitude) |
+| Location / time uncertainty | 6 km / 4 s |
+| Waveform QC | clipping (ClipNet 0.5), gaps, flatline and mouse detection |
+| Inversion | deviatoric, noise covariance with cross-covariance, azimuth control (2 sectors, 3 stations per sector) |
+| Pruning | VR target 0.70, at least 4 retained stations and 5 valid leave-one-out solutions |
 
-Each run writes to `<output_dir>/<run>/`. The event folder also gets `station_vr.csv` (outlier decision), `event_timings.csv` (seconds until each run's solution and until the event finished) and `gf_store/` (about 1 GB per event, safe to delete afterwards).
+Outputs in the event CMT folder:
 
-From Python:
+- `baseline/`: the baseline run. Its pruning trials are in `baseline/candidate_<id>/`.
+- `cmt_selection.csv`: one row for the baseline and one per trial, with `selected` marking the solution used.
+- `cmt_solution.csv`: the selected solution. The baseline is written first, as soon as it exists.
+- `pruning_decision.csv`, `relocation_decision.csv` and `relocation/relocated_event.csv`.
 
-```python
-from auto_cmt.run_event import run_cmt_event
-
-timings = run_cmt_event("2026p576643", Path("earthquake_source_table.csv"), Path("cmt_1d"), real_time=True)
-```
-
-**Performance** (ML 4.1 event 2026p758320, 8 cores):
-- The original three-run pipeline on BayesISOLA 0.2.2 took 128.9 min.
-- With BayesISOLA 0.3.0 and `run_event.py`, all three solutions are written after 7.9 min, and the event (including figures) finishes after 10.3 min.
-- The solutions are bit-identical to running the three variants separately with 0.3.0, and within float32 rounding of 0.2.2 (moment tensor < 5e-8 relative).
+The single-run `run_cmt.py` can also start from a relocation with `--relocated-event-csv`.
 
 ## 2c. Timing and profiling
 
@@ -123,6 +128,10 @@ Every `run_cmt_inversion` call writes `results/timings.csv`, even if the inversi
 The stages are timed by temporarily wrapping BayesISOLA functions (`auto_cmt/timing.py`, `BAYESISOLA_STAGES`), so BayesISOLA itself is not modified. The stages are download, station selection, waveform loading, mouse detection, station velocity models, data processing, filtering, Green's functions, time-shifted data, adaptive grid reruns, covariance, MT inversion, jackknife, results/uncertainty, writing tables, plots and the HTML report. If a BayesISOLA upgrade renames one of these functions, that stage is skipped with a warning and the run continues.
 
 Pass `--profile` (or `profile=True`) to also write a cProfile dump to `results/profile.prof`, which you can view with `snakeviz results/profile.prof`.
+
+## 2d. Environment
+
+The CMT needs the packages in `requirements.txt` (BayesISOLA, numpy < 2.5). The relocation also needs NonLinLoc and the NZCVM SFile; see [Auto relocation](Auto%20relocation.md#environment).
 
 ## 3. Notes
 

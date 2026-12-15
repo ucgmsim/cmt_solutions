@@ -16,6 +16,7 @@ from BayesISOLA.gf_helpers import build_regular_velocity_grid
 from BayesISOLA.workflows import run_auto_cmt
 from obspy.clients.fdsn import Client as FDSNClient
 
+from auto_cmt.relocation import RELOCATION_DECISION_FILENAME, apply_relocation
 from auto_cmt.timing import PROFILE_FILENAME, TIMINGS_FILENAME, StageTimer
 from qcore import cli
 
@@ -60,7 +61,11 @@ SMALL_EVENT_BAND = (0.04, 0.08)
 SMALL_EVENT_MAX_MAG = 4.5
 
 
-def inversion_band(magnitude: float) -> tuple[float, float]:
+def inversion_band(
+    magnitude: float,
+    large_min_mag: float = SMALL_EVENT_MAX_MAG,
+    large_band: tuple[float, float] = PRODUCTION_BAND,
+) -> tuple[float, float]:
     """
     Get the inversion frequency band for an event magnitude.
 
@@ -68,14 +73,91 @@ def inversion_band(magnitude: float) -> tuple[float, float]:
     ----------
     magnitude : float
         Catalogue magnitude of the event.
+    large_min_mag : float, optional
+        Smallest magnitude that uses large_band, by default SMALL_EVENT_MAX_MAG.
+    large_band : tuple[float, float], optional
+        Band from large_min_mag up, by default PRODUCTION_BAND.
 
     Returns
     -------
     tuple[float, float]
-        (freqmin, freqmax) in Hz, SMALL_EVENT_BAND below SMALL_EVENT_MAX_MAG,
-        PRODUCTION_BAND otherwise.
+        (freqmin, freqmax) in Hz, SMALL_EVENT_BAND below large_min_mag,
+        large_band otherwise.
     """
-    return SMALL_EVENT_BAND if magnitude < SMALL_EVENT_MAX_MAG else PRODUCTION_BAND
+    return SMALL_EVENT_BAND if magnitude < large_min_mag else large_band
+
+
+def timed_run_auto_cmt(args: tuple, options: dict, profile: bool = False) -> dict:
+    """
+    Run run_auto_cmt and write results/timings.csv, even when it fails.
+
+    Parameters
+    ----------
+    args : tuple
+        run_auto_cmt positional arguments (evid, datetime, lon, lat, depth, mag).
+    options : dict
+        run_auto_cmt keyword arguments, including output_dir.
+    profile : bool, optional
+        Also write a cProfile dump to results/profile.prof, by default False.
+
+    Returns
+    -------
+    dict
+        The run_auto_cmt return value, with the stage timings under "timings".
+    """
+    timer = StageTimer()
+    profiler = cProfile.Profile() if profile else nullcontext()
+    try:
+        with timer, profiler:
+            run = run_auto_cmt(*args, **options)
+    finally:
+        results_dir = Path(options["output_dir"]) / "results"
+        results_dir.mkdir(parents=True, exist_ok=True)
+        timings_df = timer.to_dataframe()
+        timings_df.to_csv(results_dir / TIMINGS_FILENAME, index=False)
+        if profile:
+            profiler.dump_stats(results_dir / PROFILE_FILENAME)
+        print(f"\nCMT stage timings:\n{timings_df.to_string(index=False)}")
+    run["timings"] = timings_df
+    return run
+
+
+def use_relocation(
+    event_row: pd.Series,
+    relocated_event_csv: Path | None,
+    depth_mode: str,
+    output_dir: Path,
+) -> tuple[pd.Series, dict[str, Any]]:
+    """
+    Apply an optional NonLinLoc relocation and record the decision.
+
+    Parameters
+    ----------
+    event_row : pd.Series
+        Catalogue event row from ``load_event_row``.
+    relocated_event_csv : Path or None
+        relocated_event.csv from the relocation step; None keeps the catalogue.
+    depth_mode : str
+        "centre" or "narrow", see ``auto_cmt.relocation.apply_relocation``.
+    output_dir : Path
+        Folder to write relocation_decision.csv into.
+
+    Returns
+    -------
+    event_row : pd.Series
+        Event row for the CMT.
+    overrides : dict
+        run_auto_cmt keyword overrides from the relocation.
+    """
+    if relocated_event_csv is None:
+        return event_row, {}
+    event_row, overrides, decision_df = apply_relocation(
+        event_row, relocated_event_csv, depth_mode
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    decision_df.to_csv(output_dir / RELOCATION_DECISION_FILENAME, index=False)
+    print(f"\nRelocation: {decision_df['reason'].iloc[0]}")
+    return event_row, overrides
 
 
 def build_nz_velocity_grid(nz_3dvm_path: Path = DEFAULT_NZ_3DVM_PATH) -> Any:
@@ -350,29 +432,15 @@ def run_cmt_inversion(
     options.update(extra_kwargs)
     options.update(overrides or {})
 
-    timer = StageTimer()
-    profiler = cProfile.Profile() if profile else nullcontext()
-    try:
-        with timer, profiler:
-            run = run_auto_cmt(
-                str(event_row["evid"]),
-                event_row["datetime"],
-                float(event_row["lon"]),
-                float(event_row["lat"]),
-                float(event_row["depth"]),
-                mag_event,
-                **options,
-            )
-    finally:
-        # Keep timings for failed runs too
-        results_dir = output_dir / "results"
-        results_dir.mkdir(parents=True, exist_ok=True)
-        timings_df = timer.to_dataframe()
-        timings_df.to_csv(results_dir / TIMINGS_FILENAME, index=False)
-        if profile:
-            profiler.dump_stats(results_dir / PROFILE_FILENAME)
-        print(f"\nCMT stage timings:\n{timings_df.to_string(index=False)}")
-    run["timings"] = timings_df
+    args = (
+        str(event_row["evid"]),
+        event_row["datetime"],
+        float(event_row["lon"]),
+        float(event_row["lat"]),
+        float(event_row["depth"]),
+        mag_event,
+    )
+    run = timed_run_auto_cmt(args, options, profile)
 
     if "cmt_solution_path" not in early_outputs:
         cmt_solution_path = write_cmt_solution_csv(run, event_row, output_dir)
@@ -412,6 +480,8 @@ def run_cmt(
     drop_stations: Annotated[list[str] | None, typer.Option()] = None,
     deviatoric: Annotated[bool, typer.Option(is_flag=True)] = False,
     profile: Annotated[bool, typer.Option(is_flag=True)] = False,
+    relocated_event_csv: Annotated[Path | None, typer.Option(dir_okay=False)] = None,
+    relocation_depth_mode: Annotated[str, typer.Option()] = "centre",
 ) -> dict:
     """
     Run the 1-D CMT inversion for one GeoNet event.
@@ -453,6 +523,13 @@ def run_cmt(
         Invert for a deviatoric moment tensor only (no isotropic component).
     profile : bool, optional
         Also write a cProfile dump of the inversion to results/profile.prof.
+    relocated_event_csv : Path, optional
+        relocated_event.csv from the NonLinLoc relocation step. Its epicentre,
+        origin time and depth replace the catalogue values where they pass the
+        quality guards; a missing file or failed relocation keeps the catalogue.
+    relocation_depth_mode : str, optional
+        "centre" keeps the production depth search around the relocated depth,
+        "narrow" searches only its 95% interval.
 
     Returns
     -------
@@ -463,6 +540,9 @@ def run_cmt(
     start_time = time.time()
 
     event_row = load_event_row(event_id, event_csv_path)
+    event_row, relocation_overrides = use_relocation(
+        event_row, relocated_event_csv, relocation_depth_mode, output_dir
+    )
 
     print("\nBuilding velocity model grid")
     nz_grid_ll = build_nz_velocity_grid(nz_3dvm_path)
@@ -480,6 +560,7 @@ def run_cmt(
         drop_stations=drop_stations,
         deviatoric=deviatoric,
         profile=profile,
+        overrides=relocation_overrides,
     )
 
     print(f"Elapsed time: {time.time() - start_time:.2f} seconds")

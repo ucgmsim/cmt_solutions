@@ -1,208 +1,397 @@
 """
-Run the three production CMT variants for one event while sharing all repeated work.
+Run the CMT for one event: relocated start, collective jackknife baseline and automatic pruning.
+
+The baseline is one BayesISOLA inversion with conventional and collective jackknife;
+``auto_prune`` then tries at most two station-pruned trials and keeps the first
+acceptable one. cmt_solution.csv is written for the baseline as soon as it
+exists, then replaced by the selected solution.
 """
 
-import multiprocessing as mp
-import re
 import time
+from copy import deepcopy
 from pathlib import Path
 from typing import Annotated, Any
 
+import matplotlib
+import numpy as np
 import pandas as pd
 import typer
+from BayesISOLA.cmt_prune import auto_prune
+from obspy.clients.fdsn import Client as FDSNClient
 
+from auto_cmt.relocation import RELOCATION_DECISION_FILENAME, apply_relocation
 from auto_cmt.run_cmt import (
     CMT_SOLUTION_FILENAME,
     DEFAULT_NZ_3DVM_PATH,
     DEFAULT_THREADS,
+    NRT_BASE_URL,
     build_nz_velocity_grid,
+    inversion_band,
     load_event_row,
-    run_cmt_inversion,
+    timed_run_auto_cmt,
+    write_cmt_solution_csv,
 )
 from qcore import cli
 
 app = typer.Typer(pretty_exceptions_enable=False)
 
-# Run folder names, in selection tie-break order (as the NZGMDB pipeline)
-RUN_ALL_STATIONS = "all_stations"
-RUN_AZIMUTH = "azimuth"
-RUN_DROP_OUTLIERS_DEV = "drop_outliers_dev"
-
-# Outlier station rule of the NZGMDB pipeline (nzgmdb/scripts/run_auto_cmt.py)
-DEFAULT_OUTLIER_Z = 5.0
-DEFAULT_OUTLIER_VR_FLOOR = -1.0
-MIN_STATIONS_AFTER_DROP = 5
-
+BASELINE_DIRNAME = "baseline"
+BASELINE_RUN = "baseline"
+CMT_SELECTION_FILENAME = "cmt_selection.csv"
+PRUNING_DECISION_FILENAME = "pruning_decision.csv"
 GF_STORE_DIRNAME = "gf_store"
-STATION_VR_FILENAME = "station_vr.csv"
-EVENT_TIMINGS_FILENAME = "event_timings.csv"
+
+# Skip routine pruning above this fractional VR
+VR_TARGET = 0.70
+# Centroid depth search from the relocation: +/- max(2 x 95% depth interval, 10 km)
+DEPTH95_FACTOR = 2.0
+MIN_DEPTH_SEARCH_KM = 10.0
+# Depth search around a catalogue depth (relocated depth not used)
+CATALOGUE_DEPTH_MULTIPLIERS = (0.3, 3.0)
+MIN_RETAINED_STATIONS = 4
+MIN_VALID_LOO = 5
+
+# Inversion band (Hz) from the catalogue magnitude, not the recovered Mw
+LARGE_EVENT_BAND = (0.02, 0.05)
+LARGE_EVENT_MIN_MAG = 5.0
+
+CMT_SETTINGS = {
+    "gf_source": "axitra",
+    "gf_options": None,
+    "source_time_function": "step",
+    "waveform_source": "fdsn",
+    "min_radius_km": 0,
+    "max_radius_km": None,
+    "radius_scale_factor": 1.8,
+    "ground_level": True,
+    "channels": ("HH?", "BH?", "LH?"),
+    "channel_priority": ("HH", "BH", "LH"),
+    "taup_model": "iasp91",
+    "overwrite_waveforms": False,
+    "max_download_attempts": 3,
+    "download_retry_wait_s": 60.0,
+    "download_workers": 8,
+    "waveform_qc": {
+        "enabled": True,
+        "clipping": True,
+        "ClipNet_threshold": 0.50,
+        "ClipNet_extrapolation": False,
+        "gaps": True,
+        "flatline": True,
+        "snr": False,
+        "detect_mouse": True,
+    },
+    "channel_fallback": True,
+    "azimuth_selection_after_qc": True,
+    "location_unc_km": 6.0,
+    "time_unc_s": 4.0,
+    "min_depth_km": 3.0,
+    "step_x_km": 1.0,
+    "step_z_km": 1.0,
+    "max_grid_points": 5000,
+    "add_rupture_length": True,
+    "rupture_velocity_m_s": 1000.0,
+    "wavelengths": 5,
+    "s_velocity": 3000.0,
+    "adaptive_grid_search": {
+        "adaptive_grid": True,
+        "adaptive_refine_factor": 0,
+        "adaptive_max_expansions": 3,
+        "adaptive_max_total_reruns": 3,
+        "adaptive_max_grid_points": 20000,
+    },
+    "azimuth_control": {
+        "azimuth_selection": True,
+        "azimuth_min_sectors": 2,
+        "azimuth_max_stations_per_sector": 3,
+        "minimum_stations": MIN_RETAINED_STATIONS,
+    },
+    "station_jackknife": {
+        "jackknife_min_stations": MIN_RETAINED_STATIONS,
+        "consensus_values": {
+            "min_frac": 2 / 3,
+            "max_kagan_deg": 20.0,
+            "strong_disagreement_deg": 40.0,
+            "min_valid_loo": MIN_VALID_LOO,
+            "min_valid_frac": 2 / 3,
+        },
+        "reserve_station_gf": True,
+    },
+    "velocity_slowest_m_s": 1000.0,
+    "noise_factor": 4.0,
+    "edge_margin_s": 1.0,
+    "invert_displacement": False,
+    "use_precalculated_Green": "auto",
+    "gf_bundle_depths": True,
+    "gf_fmax_factor": None,
+    "gf_xl_km": None,
+    "covariance": "noise",
+    "crosscovariance": True,
+    "deviatoric": True,
+    "detect_mouse": True,
+    "mouse_s": 70.0,
+    "uncertainty_scale": "residual",
+    "uncertainty_scale_floor": 1.0,
+    "uncertainty_random_state": 42,
+    "save_posterior_cells": False,
+}
 
 
-def compute_station_vr(station_df: pd.DataFrame) -> pd.Series:
+def depth_multipliers(
+    depth_km: float, cmt_depth_km: float, depth95_km: float | None
+) -> tuple[float, float]:
     """
-    Compute the mean variance reduction per station over its used components.
+    Get the centroid depth search multipliers around the starting depth
 
     Parameters
     ----------
-    station_df : pd.DataFrame
-        BayesISOLA station_df.csv table, one row per station component.
+    depth_km : float
+        Starting (relocated or catalogue) depth in km
+    cmt_depth_km : float
+        Starting depth passed to the CMT (depth_km, at least min_depth_km)
+    depth95_km : float or None
+        Relocated 95% depth half-width in km; None when the relocated depth
+        is not used, which keeps the production 0.3-3 x depth search
 
     Returns
     -------
-    pd.Series
-        Station VR indexed by station ID (NET.STA.LOC, "--" for no location).
+    min_depth_multiplier : float
+        Shallowest search depth as a fraction of the starting depth
+    max_depth_multiplier : float
+        Deepest search depth as a multiple of the starting depth
     """
-    used_df = station_df[station_df["used"].astype(bool)].dropna(
-        subset=["variance_reduction"]
+    if depth95_km is None:
+        return CATALOGUE_DEPTH_MULTIPLIERS
+    depth_search = max(DEPTH95_FACTOR * depth95_km, MIN_DEPTH_SEARCH_KM)
+    return (
+        max(0.0, 1.0 - depth_search / cmt_depth_km),
+        max((depth_km + depth_search) / cmt_depth_km, 1.0 + 1.0 / cmt_depth_km),
     )
-    location = used_df["location"].fillna("").astype(str).str.strip()
-    station_id = (
-        used_df["network"].astype(str).str.strip()
-        + "."
-        + used_df["station"].astype(str).str.strip()
-        + "."
-        + location.where(location != "", "--")
-    )
-    return used_df.groupby(station_id)["variance_reduction"].mean()
 
 
-def robust_z_score(station_vr: pd.Series) -> pd.Series:
+def _read_first_row(ffp: Path) -> dict[str, Any]:
     """
-    Compute the robust (median / MAD) z-score of each station's VR.
+    Read the first row of a CSV as a dict, empty when missing
 
     Parameters
     ----------
-    station_vr : pd.Series
-        Station VR indexed by station ID.
+    ffp : Path
+        CSV file
 
     Returns
     -------
-    pd.Series
-        Robust z-score indexed by station ID.
+    row : dict
+        First row, empty if the file is missing or empty
     """
-    median = station_vr.median()
-    # Floor the MAD so identical VRs don't divide by zero
-    mad = max(1.4826 * (station_vr - median).abs().median(), 1e-6)
-    return (station_vr - median) / mad
+    try:
+        df = pd.read_csv(ffp)
+    except (OSError, ValueError):
+        return {}
+    return df.iloc[0].to_dict() if len(df) else {}
 
 
-def find_outlier_stations(
-    station_vr_all: pd.Series,
-    station_vr_azimuth: pd.Series,
-    outlier_z: float = DEFAULT_OUTLIER_Z,
-    outlier_vr_floor: float = DEFAULT_OUTLIER_VR_FLOOR,
-) -> tuple[list[str], pd.DataFrame]:
+def _station_list(stations: Any) -> str:
     """
-    Find stations that are VR outliers in both the all-stations and azimuth runs.
-
-    Same rule as the NZGMDB pipeline: an outlier has a robust z-score below
-    -outlier_z and a VR below outlier_vr_floor, in both runs, and stations are
-    only dropped while at least MIN_STATIONS_AFTER_DROP remain.
+    Convert an auto_prune comma separated station list to the ; separated form
 
     Parameters
     ----------
-    station_vr_all : pd.Series
-        Station VR from the all-stations run.
-    station_vr_azimuth : pd.Series
-        Station VR from the azimuth-control run.
-    outlier_z : float, optional
-        Robust z-score magnitude a station must fall below, by default 5.0.
-    outlier_vr_floor : float, optional
-        Station VR a station must fall below, by default -1.0.
+    stations : Any
+        Comma separated station IDs, NaN or None
 
     Returns
     -------
-    dropped : list[str]
-        Station IDs (NET.STA.LOC) to drop.
-    station_vr_df : pd.DataFrame
-        Per-station VR, z-score and outlier flags for both runs.
+    stations : str
+        ; separated station IDs (as in the 3-run cmt_selection.csv)
     """
-    station_vr_df = pd.DataFrame(
-        index=station_vr_all.index.union(station_vr_azimuth.index)
-    )
-    station_vr_df.index.name = "station_id"
-    for name, station_vr in [
-        (RUN_ALL_STATIONS, station_vr_all),
-        (RUN_AZIMUTH, station_vr_azimuth),
-    ]:
-        z = robust_z_score(station_vr)
-        outlier = (z < -outlier_z) & (station_vr < outlier_vr_floor)
-        station_vr_df[f"vr_{name}"] = station_vr
-        station_vr_df[f"z_{name}"] = z
-        station_vr_df[f"outlier_{name}"] = outlier.reindex(
-            station_vr_df.index, fill_value=False
+    if stations is None or pd.isna(stations):
+        return ""
+    return ";".join(s.strip() for s in str(stations).split(",") if s.strip())
+
+
+def build_selection_df(
+    output_dir: Path, decision: dict[str, Any], trials: pd.DataFrame
+) -> pd.DataFrame:
+    """
+    Build cmt_selection.csv: one row for the baseline and each pruning trial
+
+    Parameters
+    ----------
+    output_dir : Path
+        Event CMT folder
+    decision : dict
+        auto_prune decision
+    trials : pd.DataFrame
+        auto_prune trial table
+
+    Returns
+    -------
+    selection_df : pd.DataFrame
+        run, folder, status, message, variance_reduction, Mw,
+        centroid_depth_km, n_stations, dropped_stations, added_stations,
+        selected and the pruning outcome
+    """
+    baseline_dir = output_dir / BASELINE_DIRNAME
+    rows = []
+    for trial in [{}, *trials.to_dict("records")]:
+        relative_dir = str(trial.get("trial_directory", "."))
+        run_name = BASELINE_RUN if relative_dir == "." else relative_dir
+        run_dir = baseline_dir / relative_dir
+        summary = _read_first_row(run_dir / "results" / "solution_summary.csv")
+        centroid = _read_first_row(run_dir / "results" / "centroid_location.csv")
+        jackknife = _read_first_row(run_dir / "results" / "jackknife_summary.csv")
+        status = "ok" if summary else "failed"
+        rows.append(
+            {
+                "run": run_name,
+                "folder": str(run_dir.resolve()),
+                "status": status,
+                "message": str(trial.get("status", "")) if trial else "",
+                "variance_reduction": summary.get("variance_reduction", np.nan),
+                "Mw": summary.get("Mw", np.nan),
+                "centroid_depth_km": centroid.get("centroid_depth_km", np.nan),
+                "n_stations": jackknife.get("n_active_stations", np.nan),
+                "stability_status": jackknife.get("stability_status", ""),
+                "dropped_stations": _station_list(trial.get("actual_removed")),
+                "added_stations": _station_list(trial.get("actual_added")),
+                "selected": relative_dir == decision["selected_directory"],
+                "prune_outcome": decision.get("outcome", ""),
+                "prune_reason": decision.get("outcome_reason", ""),
+            }
         )
-    outlier_cols = [f"outlier_{RUN_ALL_STATIONS}", f"outlier_{RUN_AZIMUTH}"]
-    station_vr_df["dropped"] = station_vr_df[outlier_cols].all(axis=1)
-    dropped = station_vr_df.index[station_vr_df["dropped"]].tolist()
-    if dropped and len(station_vr_all) - len(dropped) < MIN_STATIONS_AFTER_DROP:
-        station_vr_df["dropped"] = False
-        dropped = []
-    return dropped, station_vr_df.reset_index()
+    return pd.DataFrame(rows)
 
 
-def read_station_df(run_dir: Path) -> pd.DataFrame:
+def run_event(
+    event_row: pd.Series,
+    output_dir: Path,
+    velocity_model: Any,
+    real_time: bool = False,
+    threads: int = DEFAULT_THREADS,
+    relocated_event_csv: Path | None = None,
+    plot: bool = True,
+    vr_target: float = VR_TARGET,
+) -> pd.DataFrame:
     """
-    Read a run's station_df.csv, keeping station codes as strings.
-
-    Parameters
-    ----------
-    run_dir : Path
-        CMT run folder.
-
-    Returns
-    -------
-    pd.DataFrame
-        Station/component fit table.
-    """
-    return pd.read_csv(
-        run_dir / "results" / "station_df.csv",
-        dtype={"network": str, "station": str, "location": str},
-    )
-
-
-def _run_variant(
-    event_row: pd.Series, run_dir: Path, velocity_model: Any, kwargs: dict[str, Any]
-) -> None:
-    """
-    Run one CMT variant (target of a child process).
+    Run the baseline and automatic pruning for one event
 
     Parameters
     ----------
     event_row : pd.Series
-        Event row.
-    run_dir : Path
-        Output folder of the run.
+        Catalogue event row from ``load_event_row``
+    output_dir : Path
+        Event CMT folder; the baseline goes to output_dir/baseline and the
+        pruning trials to output_dir/baseline/candidate_*
     velocity_model : Any
-        Velocity grid from ``build_nz_velocity_grid``.
-    kwargs : dict
-        Passed to ``run_cmt_inversion``.
-    """
-    run_cmt_inversion(event_row, run_dir, velocity_model, **kwargs)
+        Velocity grid from ``build_nz_velocity_grid``
+    real_time : bool, optional
+        Query GeoNet's near-real-time FDSN service, by default False
+    threads : int, optional
+        Axitra/inversion processes, by default DEFAULT_THREADS
+    relocated_event_csv : Path, optional
+        relocated_event.csv from ``auto_cmt.relocate_event``; parts that pass
+        the guards in ``auto_cmt.relocation`` replace the catalogue values,
+        by default None (catalogue hypocentre)
+    plot : bool, optional
+        Write figures, the HTML page, report and posterior samples, by default True
+    vr_target : float, optional
+        Fractional VR above which pruning is skipped, by default VR_TARGET
 
-
-def _wait_for_solution(process: mp.Process, run_dir: Path) -> None:
+    Returns
+    -------
+    selection_df : pd.DataFrame
+        cmt_selection.csv table (baseline and trials, selected flag)
     """
-    Wait until a variant has written cmt_solution.csv (its figures may still be running).
+    # BayesISOLA forks workers, interactive backends are not fork-safe
+    matplotlib.use("Agg")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    baseline_dir = output_dir / BASELINE_DIRNAME
 
-    Parameters
-    ----------
-    process : mp.Process
-        Process running the variant.
-    run_dir : Path
-        Output folder of the run.
-    """
-    solution = run_dir / CMT_SOLUTION_FILENAME
-    while process.is_alive() and not solution.exists():
-        time.sleep(0.5)
-    if not solution.exists():
-        raise RuntimeError(
-            f"CMT run {run_dir.name} failed (exit code {process.exitcode})"
-        )
+    # Relocated start: guards decide what is used, depth95 sets the depth search
+    depth95_km = None
+    if relocated_event_csv is not None:
+        event_row, _, decision_df = apply_relocation(event_row, relocated_event_csv)
+        decision_df.to_csv(output_dir / RELOCATION_DECISION_FILENAME, index=False)
+        print(f"\nRelocation: {decision_df['reason'].iloc[0]}")
+        if pd.notna(decision_df["depth95_km"].iloc[0]):
+            depth95_km = float(decision_df["depth95_km"].iloc[0])
+    depth_km = float(event_row["depth"])
+    cmt_depth_km = max(depth_km, CMT_SETTINGS["min_depth_km"])
+    min_mult, max_mult = depth_multipliers(depth_km, cmt_depth_km, depth95_km)
+    freqmin, freqmax = inversion_band(
+        float(event_row["mag"]), LARGE_EVENT_MIN_MAG, LARGE_EVENT_BAND
+    )
+
+    args = (
+        str(event_row["evid"]),
+        str(event_row["datetime"]),
+        float(event_row["lon"]),
+        float(event_row["lat"]),
+        cmt_depth_km,
+        float(event_row["mag"]),
+    )
+    options = {
+        **deepcopy(CMT_SETTINGS),
+        "client": FDSNClient(base_url=NRT_BASE_URL) if real_time else "GEONET",
+        "output_dir": baseline_dir,
+        "velocity_model": velocity_model,
+        "gf_store_dir": output_dir / GF_STORE_DIRNAME,
+        "min_depth_multiplier": min_mult,
+        "max_depth_multiplier": max_mult,
+        "freqmin": freqmin,
+        "freqmax": freqmax,
+        "threads": threads,
+        "drop_stations": None,
+        "n_uncertainty": 1000 if plot else None,
+        "plot": plot,
+        "plot_preset": "summary" if plot else "none",
+        "show": False,
+        "html_output": plot,
+        "write_report": plot,
+        "progress": False,
+    }
+    print(
+        f"\nCMT: depth {args[4]:.1f} km x[{min_mult:.2f}, {max_mult:.2f}], "
+        f"band {freqmin}-{freqmax} Hz"
+    )
+
+    def publish_solution(run: dict) -> None:
+        """Write the baseline cmt_solution.csv before figures and pruning."""
+        write_cmt_solution_csv(run, event_row, output_dir)
+        print(f"\nWrote baseline CMT solution to {output_dir / CMT_SOLUTION_FILENAME}")
+
+    # The callback is for the baseline only, auto_prune reuses options for trials
+    start = time.perf_counter()
+    timed_run_auto_cmt(args, {**options, "solution_callback": publish_solution})
+    baseline_end = time.perf_counter()
+
+    # auto_prune needs the unchanged baseline options and its exported tables
+    decision, trials, _ = auto_prune(args, options, vr_target=vr_target)
+    baseline_s, prune_s = baseline_end - start, time.perf_counter() - baseline_end
+    if decision["status"] != "pruning_complete":
+        raise RuntimeError(f"Pruning did not complete: {decision}")
+    pd.DataFrame([decision]).to_csv(output_dir / PRUNING_DECISION_FILENAME, index=False)
+
+    # cmt_solution.csv from the selected run's results tables
+    results_dir = baseline_dir / decision["selected_directory"] / "results"
+    results = {
+        "centroid": pd.read_csv(results_dir / "centroid_location.csv"),
+        "summary": pd.read_csv(results_dir / "solution_summary.csv"),
+    }
+    write_cmt_solution_csv({"results": results}, event_row, output_dir)
+    selection_df = build_selection_df(output_dir, decision, trials)
+    selection_df["baseline_s"] = round(baseline_s, 1)
+    selection_df["prune_s"] = round(prune_s, 1)
+    selection_df.to_csv(output_dir / CMT_SELECTION_FILENAME, index=False)
+    print(
+        f"\nSelected {decision['selected_solution']} ({decision['outcome']}: "
+        f"{decision['outcome_reason']})\n{selection_df.to_string(index=False)}"
+    )
+    return selection_df
 
 
 @cli.from_docstring(app)
-def run_cmt_event(
+def run(
     event_id: Annotated[str, typer.Argument()],
     event_csv_path: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
     output_dir: Annotated[Path, typer.Argument(file_okay=False)],
@@ -211,146 +400,44 @@ def run_cmt_event(
         Path, typer.Option(exists=True, dir_okay=False)
     ] = DEFAULT_NZ_3DVM_PATH,
     threads: Annotated[int, typer.Option()] = DEFAULT_THREADS,
-    outlier_z: Annotated[float, typer.Option()] = DEFAULT_OUTLIER_Z,
-    outlier_vr_floor: Annotated[float, typer.Option()] = DEFAULT_OUTLIER_VR_FLOOR,
-    share_work: Annotated[bool, typer.Option()] = True,
-    background_figures: Annotated[bool, typer.Option()] = True,
-    shared_xl: Annotated[bool, typer.Option()] = False,
-) -> pd.DataFrame:
+    relocated_event_csv: Annotated[Path | None, typer.Option(dir_okay=False)] = None,
+    plot: Annotated[bool, typer.Option()] = True,
+    vr_target: Annotated[float, typer.Option()] = VR_TARGET,
+) -> None:
     """
-    Run the all_stations, azimuth and drop_outliers_dev CMT runs of one event.
-
-    Same three runs and outlier rule as the NZGMDB pipeline, but run one after
-    another, each with all ``threads`` (drop_outliers_dev needs the station
-    fits of the first two anyway). With ``share_work`` the waveforms are
-    downloaded once and all runs share one Green's function store (identical
-    receivers are computed once), which does not change any result.
-
-    With ``background_figures`` each run is its own process: as soon as it has
-    written cmt_solution.csv the next run starts, while its figures and HTML
-    report are drawn in the background. ``shared_xl`` (off by default) lets the
-    station-subset runs reuse the all_stations Green's functions at the cost of
-    a small numerical change.
+    Run the relocated baseline and automatic pruning for one event.
 
     Parameters
     ----------
     event_id : str
-        GeoNet event/public ID, e.g. "2026p576643".
+        GeoNet event ID.
     event_csv_path : Path
-        CSV with the event row (evid, datetime, lat, lon, depth, mag, ...).
+        Event CSV with evid, datetime, lat, lon, depth, mag.
     output_dir : Path
-        Event output directory; each run writes to a subfolder.
+        Event CMT folder.
     real_time : bool, optional
-        Query GeoNet's near-real-time FDSN client.
+        Query GeoNet's near-real-time FDSN service.
     nz_3dvm_path : Path, optional
-        3-D NZ velocity model CSV.
+        3-D NZ velocity model CSV for the 1-D Axitra models.
     threads : int, optional
-        Axitra thread count.
-    outlier_z : float, optional
-        Robust z-score magnitude a station must fall below to be an outlier.
-    outlier_vr_floor : float, optional
-        Station VR a station must fall below to be an outlier.
-    share_work : bool, optional
-        Download once and share the Green's function store between runs.
-    background_figures : bool, optional
-        Start the next run as soon as the previous one has written its
-        solution, drawing its figures in the background.
-    shared_xl : bool, optional
-        Give the azimuth and drop_outliers_dev runs the all_stations run's
-        Axitra ``xl`` so they reuse its Green's functions (small numerical
-        change to those two runs).
-
-    Returns
-    -------
-    pd.DataFrame
-        Wall-clock seconds per run and for the whole event.
+        Axitra/inversion processes.
+    relocated_event_csv : Path, optional
+        relocated_event.csv from auto_cmt.relocate_event.
+    plot : bool, optional
+        Write figures, HTML, report and posterior samples.
+    vr_target : float, optional
+        Fractional VR above which pruning is skipped.
     """
-    start = time.perf_counter()
-    output_dir.mkdir(parents=True, exist_ok=True)
-    event_row = load_event_row(event_id, event_csv_path)
-    velocity_model = build_nz_velocity_grid(nz_3dvm_path)
-    gf_store_dir = output_dir / GF_STORE_DIRNAME if share_work else None
-    timings = []
-    background: list[tuple[str, float, mp.Process]] = []
-    # forked children inherit the velocity grid instead of rebuilding it
-    context = mp.get_context("fork")
-
-    def run(name: str, station_df: Path | None, **kwargs: Any) -> Path:
-        run_start = time.perf_counter()
-        run_dir = output_dir / name
-        print(f"\n=== {event_id}: {name} ===")
-        kwargs = {
-            "real_time": real_time,
-            "threads": threads,
-            "station_df": station_df,
-            "gf_store_dir": gf_store_dir,
-            **kwargs,
-        }
-        if background_figures:
-            (run_dir / CMT_SOLUTION_FILENAME).unlink(missing_ok=True)
-            process = context.Process(
-                target=_run_variant, args=(event_row, run_dir, velocity_model, kwargs)
-            )
-            process.start()
-            _wait_for_solution(process, run_dir)
-            background.append((name, run_start, process))
-        else:
-            _run_variant(event_row, run_dir, velocity_model, kwargs)
-        timings.append(
-            {
-                "run": name,
-                "solution_s": time.perf_counter() - run_start,
-                "solution_at_s": time.perf_counter() - start,
-            }
-        )
-        return run_dir
-
-    all_dir = run(RUN_ALL_STATIONS, None)
-    downloaded = (
-        all_dir / "metadata" / "stations_downloaded.csv" if share_work else None
+    run_event(
+        load_event_row(event_id, event_csv_path),
+        output_dir,
+        build_nz_velocity_grid(nz_3dvm_path),
+        real_time,
+        threads,
+        relocated_event_csv,
+        plot,
+        vr_target,
     )
-    subset_overrides = {}
-    if shared_xl:
-        grdat = (all_dir / "green" / "grdat.hed").read_text()
-        subset_overrides["gf_xl_km"] = (
-            float(re.search(r"xl=([0-9.]+)", grdat).group(1)) / 1e3
-        )
-    azimuth_dir = run(
-        RUN_AZIMUTH, downloaded, azimuth_control=True, overrides=subset_overrides
-    )
-
-    dropped, station_vr_df = find_outlier_stations(
-        compute_station_vr(read_station_df(all_dir)),
-        compute_station_vr(read_station_df(azimuth_dir)),
-        outlier_z,
-        outlier_vr_floor,
-    )
-    station_vr_df.to_csv(output_dir / STATION_VR_FILENAME, index=False)
-    print(f"Dropping stations: {dropped or 'none'}")
-    run(
-        RUN_DROP_OUTLIERS_DEV,
-        downloaded,
-        drop_stations=dropped,
-        deviatoric=True,
-        overrides=subset_overrides,
-    )
-    timings.append(
-        {"run": "all solutions", "solution_at_s": time.perf_counter() - start}
-    )
-
-    # figures still being drawn in the background
-    for name, run_start, process in background:
-        process.join()
-        if process.exitcode != 0:
-            print(
-                f"Warning: figures/report of {name} ended with exit code {process.exitcode}"
-            )
-
-    timings.append({"run": "event", "solution_at_s": time.perf_counter() - start})
-    timings_df = pd.DataFrame(timings)
-    timings_df.to_csv(output_dir / EVENT_TIMINGS_FILENAME, index=False)
-    print(timings_df.to_string(index=False))
-    return timings_df
 
 
 if __name__ == "__main__":

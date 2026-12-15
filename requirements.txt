@@ -1,6 +1,7 @@
 pandas
 typer
-numpy
+# Held below 2.5: np.linalg.eig returns complex values from 2.5, which breaks BayesISOLA (#29)
+numpy<2.5
 matplotlib
 streamlit
 pydeck
@@ -9,4 +10,7 @@ shapely
 requests
 qcore-utils>=2025.12.1
 source_modelling>=2025.12.1
-BayesISOLA==0.3.0
+BayesISOLA==0.4.0
+h5py
+pyproj
+scipy
