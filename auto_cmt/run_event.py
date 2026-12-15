@@ -4,7 +4,8 @@ Run the CMT for one event: relocated start, collective jackknife baseline and au
 The baseline is one BayesISOLA inversion with conventional and collective jackknife;
 ``auto_prune`` then tries at most two station-pruned trials and keeps the first
 acceptable one. cmt_solution.csv is written for the baseline as soon as it
-exists, then replaced by the selected solution.
+exists, then replaced by the selected solution. Figures are drawn last, only
+for the baseline and the selected trial.
 """
 
 import time
@@ -16,7 +17,7 @@ import matplotlib
 import numpy as np
 import pandas as pd
 import typer
-from BayesISOLA.cmt_prune import auto_prune
+from BayesISOLA.cmt_prune import auto_prune, render_deferred
 from obspy.clients.fdsn import Client as FDSNClient
 
 from auto_cmt.relocation import RELOCATION_DECISION_FILENAME, apply_relocation
@@ -262,6 +263,64 @@ def build_selection_df(
     return pd.DataFrame(rows)
 
 
+def _prune_and_select(
+    args: tuple,
+    options: dict,
+    event_row: pd.Series,
+    output_dir: Path,
+    vr_target: float,
+    baseline_s: float,
+) -> tuple[pd.DataFrame, dict, list]:
+    """
+    Run auto_prune and write the selected solution
+
+    Parameters
+    ----------
+    args : tuple
+        run_auto_cmt positional arguments
+    options : dict
+        Unchanged baseline run_auto_cmt options
+    event_row : pd.Series
+        Event row used for cmt_solution.csv
+    output_dir : Path
+        Event CMT folder
+    vr_target : float
+        Fractional VR above which pruning is skipped
+    baseline_s : float
+        Baseline run time in seconds
+
+    Returns
+    -------
+    selection_df : pd.DataFrame
+        Selection table (baseline and trials, selected flag)
+    decision : dict
+        auto_prune decision
+    trial_work : list
+        auto_prune trial work, holding the deferred figures of the selected trial
+    """
+    prune_start = time.perf_counter()
+    # auto_prune needs the unchanged baseline options and its exported tables
+    decision, trials, trial_work = auto_prune(args, options, vr_target=vr_target)
+    prune_s = time.perf_counter() - prune_start
+    if decision["status"] != "pruning_complete":
+        raise RuntimeError(f"Pruning did not complete: {decision}")
+    pd.DataFrame([decision]).to_csv(output_dir / PRUNING_DECISION_FILENAME, index=False)
+
+    # cmt_solution.csv from the selected run's results tables
+    results_dir = (
+        output_dir / BASELINE_DIRNAME / decision["selected_directory"] / "results"
+    )
+    results = {
+        "centroid": pd.read_csv(results_dir / "centroid_location.csv"),
+        "summary": pd.read_csv(results_dir / "solution_summary.csv"),
+    }
+    write_cmt_solution_csv({"results": results}, event_row, output_dir)
+    selection_df = build_selection_df(output_dir, decision, trials)
+    selection_df["baseline_s"] = round(baseline_s, 1)
+    selection_df["prune_s"] = round(prune_s, 1)
+    return selection_df, decision, trial_work
+
+
 def run_event(
     event_row: pd.Series,
     output_dir: Path,
@@ -348,6 +407,8 @@ def run_event(
         "show": False,
         "html_output": plot,
         "write_report": plot,
+        # Figures are rendered after pruning, see render_deferred below
+        "defer_plots": plot,
         "progress": False,
     }
     print(
@@ -362,26 +423,26 @@ def run_event(
 
     # The callback is for the baseline only, auto_prune reuses options for trials
     start = time.perf_counter()
-    timed_run_auto_cmt(args, {**options, "solution_callback": publish_solution})
+    baseline_run = timed_run_auto_cmt(
+        args, {**options, "solution_callback": publish_solution}
+    )
     baseline_end = time.perf_counter()
 
-    # auto_prune needs the unchanged baseline options and its exported tables
-    decision, trials, _ = auto_prune(args, options, vr_target=vr_target)
-    baseline_s, prune_s = baseline_end - start, time.perf_counter() - baseline_end
-    if decision["status"] != "pruning_complete":
-        raise RuntimeError(f"Pruning did not complete: {decision}")
-    pd.DataFrame([decision]).to_csv(output_dir / PRUNING_DECISION_FILENAME, index=False)
+    try:
+        selection_df, decision, trial_work = _prune_and_select(
+            args, options, event_row, output_dir, vr_target, baseline_end - start
+        )
+    except Exception:
+        # Keep the baseline figures when pruning fails
+        if plot:
+            render_deferred(baseline_run, [])
+        raise
 
-    # cmt_solution.csv from the selected run's results tables
-    results_dir = baseline_dir / decision["selected_directory"] / "results"
-    results = {
-        "centroid": pd.read_csv(results_dir / "centroid_location.csv"),
-        "summary": pd.read_csv(results_dir / "solution_summary.csv"),
-    }
-    write_cmt_solution_csv({"results": results}, event_row, output_dir)
-    selection_df = build_selection_df(output_dir, decision, trials)
-    selection_df["baseline_s"] = round(baseline_s, 1)
-    selection_df["prune_s"] = round(prune_s, 1)
+    # Figures for the baseline and the selected trial, after the solution is final
+    plot_start = time.perf_counter()
+    if plot:
+        render_deferred(baseline_run, trial_work)
+    selection_df["plots_s"] = round(time.perf_counter() - plot_start, 1)
     selection_df.to_csv(output_dir / CMT_SELECTION_FILENAME, index=False)
     print(
         f"\nSelected {decision['selected_solution']} ({decision['outcome']}: "
